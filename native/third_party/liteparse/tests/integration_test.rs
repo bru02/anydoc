@@ -387,6 +387,35 @@ async fn test_extract_blocks_carries_geometry_without_changing_markdown() {
         ys.windows(2).all(|w| w[0] <= w[1]),
         "blocks should be in reading order, got {ys:?}"
     );
+    // Every block links back to the page's text items: in bounds, sorted,
+    // present on every text-bearing block, and never shared between blocks.
+    let n_items = with.pages[0].text_items.len();
+    let mut seen = std::collections::HashSet::new();
+    for b in blocks {
+        assert!(b.text_item_indices.iter().all(|&i| i < n_items));
+        assert!(b.text_item_indices.windows(2).all(|w| w[0] < w[1]));
+        assert!(
+            matches!(b.kind.as_str(), "rule" | "figure") || !b.text_item_indices.is_empty(),
+            "{} block carries no text items",
+            b.kind
+        );
+        for &i in &b.text_item_indices {
+            assert!(seen.insert(i), "item {i} attributed to two blocks");
+        }
+        let cells = b
+            .header
+            .iter()
+            .flatten()
+            .chain(b.rows.iter().flatten().flatten());
+        for cell in cells {
+            assert!(cell.text_item_indices.iter().all(|&i| i < n_items));
+            assert!(
+                cell.text_item_indices
+                    .iter()
+                    .all(|i| b.text_item_indices.contains(i))
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -736,6 +765,9 @@ impl liteparse::ocr::OcrEngine for ProbeEngine {
                 bbox: [10.0, 10.0, 200.0, 40.0],
                 confidence: 0.99,
                 polygon: None,
+                rotation: None,
+                words: Vec::new(),
+                faint: false,
             }])
         })
     }
@@ -810,7 +842,7 @@ async fn test_ocr_worker_is_refilled_before_slowest_request_finishes() {
     let parser = LiteParse::new(LiteParseConfig {
         ocr_enabled: true,
         num_workers: 2,
-        dpi: 72.0,
+        dpi: Some(72.0),
         quiet: true,
         ..Default::default()
     })
@@ -872,7 +904,7 @@ async fn test_ocr_rounds_cover_every_page_once() {
         let parser = LiteParse::new(LiteParseConfig {
             ocr_enabled: true,
             num_workers,
-            dpi: 150.0,
+            dpi: Some(150.0),
             quiet: true,
             ..Default::default()
         })
@@ -946,10 +978,13 @@ async fn test_ocr_rounds_fill_across_sparse_pages() {
 
     let calls = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
+    // Fewer workers than the fixture's OCR pages (4: 2 sparse-text, 3 with images, overlapping),
+    // so the window has more than one round of pages to fill across native-text pages.
+    let workers = 3;
     let parser = LiteParse::new(LiteParseConfig {
         ocr_enabled: true,
-        num_workers: 8,
-        dpi: 72.0, // Small rasters: this test is about scheduling, not pixels.
+        num_workers: workers,
+        dpi: Some(72.0), // Small rasters: this test is about scheduling, not pixels.
         quiet: true,
         ..Default::default()
     })
@@ -966,7 +1001,7 @@ async fn test_ocr_rounds_fill_across_sparse_pages() {
 
     let recognized = calls.load(Ordering::SeqCst);
     assert!(
-        recognized > 8,
+        recognized > workers,
         "expected the fixture to need OCR on more than one round's worth of pages, got {recognized}"
     );
     assert!(
@@ -979,7 +1014,7 @@ async fn test_ocr_rounds_fill_across_sparse_pages() {
     // pages are interleaved with native-text pages it skips.
     assert_eq!(
         peak.load(Ordering::SeqCst),
-        8,
+        workers,
         "the OCR window must fill to num_workers across skipped pages; a lower peak means \
          the window is being cut short by page span"
     );
@@ -1038,6 +1073,151 @@ fn raw_text_items_account_for_every_glyph() {
         text.chars().any(|c| c.is_alphabetic()),
         "sample text survives: {text:?}"
     );
+}
+
+/// The opt-in entry point returns the same items plus one advance per glyph.
+/// Those advances add up to `text_width`, except in an item with a ligature
+/// (sample.pdf prints "file" with an fi ligature), where they add up to less.
+#[test]
+#[serial]
+fn glyph_widths_are_opt_in_and_sum_to_text_width() {
+    use liteparse::{extract_raw_text_items, extract_raw_text_items_with_glyph_widths};
+
+    let lib = pdfium::Library::init();
+    let document = lib
+        .load_document("../../integration_tests_data/sample.pdf", None)
+        .expect("sample.pdf loads");
+    let page = document.page(0).expect("page 0 loads");
+    let text_page = page.text().expect("text page loads");
+    let view_box = page.view_box().expect("page has a bounding box");
+
+    let plain = extract_raw_text_items(&page, &text_page, &view_box, None);
+    let with_widths = extract_raw_text_items_with_glyph_widths(&page, &text_page, &view_box, None);
+    assert!(plain.iter().all(|item| item.glyph_widths.is_none()));
+    assert!(plain.iter().all(|item| item.glyph_boxes.is_none()));
+    assert_eq!(plain.len(), with_widths.len());
+
+    let mut uneven = false;
+    let mut ligature = false;
+    let mut tight = false;
+    for (a, b) in plain.iter().zip(&with_widths) {
+        let widths = b.glyph_widths.as_ref().expect("opt-in fills glyph_widths");
+        assert_eq!(widths.len(), b.char_codes.len());
+        let sum = widths.iter().fold(0.0f32, |sum, w| sum + w);
+        if sum < b.text_width {
+            ligature = true;
+        } else {
+            assert_eq!(sum.to_bits(), b.text_width.to_bits(), "{:?}", b.text);
+        }
+        let boxes = b.glyph_boxes.as_ref().expect("opt-in fills glyph_boxes");
+        assert_eq!(boxes.len(), b.char_codes.len());
+        // Ink is shorter than the ascent-to-descent cell for most letters.
+        tight |= boxes
+            .iter()
+            .any(|g| g.strict.bottom - g.strict.top < g.loose.bottom - g.loose.top - 0.5);
+        let mut b = b.clone();
+        b.glyph_widths = None;
+        b.glyph_boxes = None;
+        assert_eq!(a, &b, "opt-in changes nothing else");
+        uneven |= widths
+            .windows(2)
+            .any(|w| w[0] > 0.0 && w[1] > 0.0 && w[0] != w[1]);
+    }
+    assert!(
+        uneven,
+        "a proportional font gives glyphs different advances"
+    );
+    assert!(ligature, "sample.pdf has an item with a ligature");
+    assert!(tight, "strict boxes hug the ink inside the loose cells");
+}
+
+/// One page that shows `(\002ce) Tj` in 12 pt Helvetica, where char code 2 is the
+/// `fi` ligature and its ToUnicode entry maps it to "fi".
+fn ligature_pdf() -> Vec<u8> {
+    let content = "BT /F1 12 Tf 72 700 Td (\\002ce) Tj ET\n";
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def\n\
+                1 begincodespacerange <00> <FF> endcodespacerange\n\
+                1 beginbfchar <02> <00660069> endbfchar\n\
+                1 beginbfrange <20> <7E> <0020> endbfrange\n\
+                endcmap CMapName currentdict /CMap defineresource pop end end\n";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> >> >>"
+            .to_string(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}endstream",
+            content.len()
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding \
+         /BaseEncoding /WinAnsiEncoding /Differences [2 /fi] >> /ToUnicode 6 0 R >>"
+            .to_string(),
+        format!("<< /Length {} >>\nstream\n{cmap}endstream", cmap.len()),
+    ];
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+    for offset in offsets {
+        pdf.extend(format!("{offset:010} 00000 n \n").bytes());
+    }
+    pdf.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .bytes(),
+    );
+    pdf
+}
+
+/// Without the opt-in, `text_width` is the Helvetica advances of the item's glyphs:
+/// a ligature glyph is read by its char code and each of its two chars carries its
+/// whole advance, and a generated space with no font adds 0. With the opt-in, the
+/// two chars share the ligature's one advance.
+#[test]
+#[serial]
+fn text_width_reads_char_codes_and_counts_a_missing_width_as_zero() {
+    use liteparse::{extract_raw_text_items, extract_raw_text_items_with_glyph_widths};
+
+    let lib = pdfium::Library::init();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ligature.pdf");
+    std::fs::write(&path, ligature_pdf()).unwrap();
+    let document = lib
+        .load_document(path.to_str().unwrap(), None)
+        .expect("ligature.pdf loads");
+    let page = document.page(0).expect("page 0 loads");
+    let text_page = page.text().expect("text page loads");
+    let view_box = page.view_box().expect("page has a bounding box");
+    let items = extract_raw_text_items(&page, &text_page, &view_box, None);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].text, "fice");
+    // Helvetica advances per 1000 em: fi 500, c 500, e 556; at 12 pt.
+    assert_eq!(items[0].text_width, 6.0 + 6.0 + 6.0 + 6.672);
+    let with_widths = extract_raw_text_items_with_glyph_widths(&page, &text_page, &view_box, None);
+    assert_eq!(
+        with_widths[0].glyph_widths,
+        Some(vec![3.0, 3.0, 6.0, 6.672])
+    );
+
+    let document = lib
+        .load_document("../../integration_tests_data/diagonal_column.pdf", None)
+        .expect("diagonal_column.pdf loads");
+    let page = document.page(0).expect("page 0 loads");
+    let text_page = page.text().expect("text page loads");
+    let view_box = page.view_box().expect("page has a bounding box");
+    let generated: Vec<_> = extract_raw_text_items(&page, &text_page, &view_box, None)
+        .into_iter()
+        .filter(|item| item.char_codes == [0])
+        .collect();
+    assert!(!generated.is_empty(), "the page has generated spaces");
+    assert!(generated.iter().all(|item| item.text_width == 0.0));
 }
 
 /// A page whose content stream pairs a y-flipped CTM and `-100 Tz` with a
@@ -1190,7 +1370,7 @@ fn correction(page: u32, angle: u16) -> liteparse::config::PageOrientationCorrec
 }
 
 #[tokio::test]
-async fn test_rotated_fixture_reads_wrong_without_correction() {
+async fn test_rotated_fixture_auto_uprights_text_while_preserving_original_coords() {
     let upright = text_only_parser(vec![])
         .parse("../../integration_tests_data/sample.pdf")
         .await
@@ -1199,9 +1379,14 @@ async fn test_rotated_fixture_reads_wrong_without_correction() {
         .parse("../../integration_tests_data/sample_rotated_180.pdf")
         .await
         .unwrap();
+    assert_eq!(
+        rotated.pages[0].text, upright.pages[0].text,
+        "rotated born-digital PDF should auto-upright its extracted text"
+    );
     assert_ne!(
-        upright.pages[0].text, rotated.pages[0].text,
-        "fixture is not actually inverted; the correction test below would be vacuous"
+        rotated.pages[0].text_items[0].y.round() as i32,
+        upright.pages[0].text_items[0].y.round() as i32,
+        "without explicit page_orientation_corrections, item boxes stay in the original page frame"
     );
 }
 
@@ -1235,6 +1420,30 @@ async fn test_orientation_correction_90_restores_upright_parse() {
     assert_eq!(corrected.pages[0].text, upright.pages[0].text);
     assert_eq!(corrected.pages[0].page_width, upright.pages[0].page_width);
     assert_eq!(corrected.pages[0].page_height, upright.pages[0].page_height);
+}
+
+// Without a correction the sideways fixture's text is quarter-turned text, which reads
+// top to bottom. It must come out with the upright parse's words in the upright order;
+// the lines used to come out last to first, each cut into fragments.
+#[tokio::test]
+async fn test_sideways_fixture_keeps_upright_words_and_order() {
+    let words = |text: &str| {
+        text.split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let upright = text_only_parser(vec![])
+        .parse("../../integration_tests_data/sample.pdf")
+        .await
+        .unwrap();
+    let sideways = text_only_parser(vec![])
+        .parse("../../integration_tests_data/sample_rotated_90cw.pdf")
+        .await
+        .unwrap();
+    assert_eq!(
+        words(&sideways.pages[0].text),
+        words(&upright.pages[0].text)
+    );
 }
 
 #[tokio::test]
@@ -1325,6 +1534,9 @@ impl liteparse::ocr::OcrEngine for FailingWidthsEngine {
                 bbox: [4.0, 4.0, 100.0, 24.0],
                 confidence: 0.99,
                 polygon: None,
+                rotation: None,
+                words: Vec::new(),
+                faint: false,
             }])
         })
     }
@@ -1337,7 +1549,7 @@ async fn parse_with_failing_widths(
     LiteParse::new(LiteParseConfig {
         ocr_enabled: true,
         num_workers: 2,
-        dpi: 72.0,
+        dpi: Some(72.0),
         quiet: true,
         ocr_failure_fatal: fatal,
         ..Default::default()
@@ -1450,4 +1662,49 @@ async fn test_rotated_map_labels_keep_layout_canvas_bounded() {
         canvas.height,
         page.page_height
     );
+}
+
+/// `max_long_edge` picks a dpi per page in one render call: pages over the cap
+/// render with their long edge at exactly the cap, smaller pages keep the
+/// configured dpi, and `None` leaves every page at the configured dpi.
+#[test]
+#[serial]
+fn test_render_for_ocr_max_long_edge_fits_each_page() {
+    use liteparse::stages::{self, Library, OcrRenderOptions};
+
+    let lib = Library::init();
+    let input = PdfInput::Bytes(blank_pdf(&[(612, 792), (960, 540), (200, 200)]));
+    let document = stages::open(&lib, &input, None, &[]).unwrap();
+    let parser = LiteParse::new(LiteParseConfig::default());
+    let pages = stages::extract(&document, &parser.extract_request(None, usize::MAX))
+        .unwrap()
+        .pages;
+    let render = |max_long_edge, max_rasters| {
+        let options = OcrRenderOptions {
+            dpi: 300.0,
+            max_long_edge,
+            max_rasters,
+            selection: Some([1, 2, 3].into_iter().collect()),
+            ..OcrRenderOptions::default()
+        };
+        stages::render_for_ocr(&document, &pages, 0, &options).unwrap()
+    };
+
+    let (capped, next) = render(Some(1600), 0);
+    assert_eq!(next, 3);
+    let sizes: Vec<_> = capped.iter().map(|r| r.image.dimensions()).collect();
+    assert_eq!(sizes, [(1236, 1600), (1600, 900), (833, 833)]);
+    assert!((capped[0].dpi - 1600.0 * 72.0 / 792.0).abs() < 1e-3);
+    assert!((capped[1].dpi - 120.0).abs() < 1e-3);
+    assert_eq!(capped[2].dpi, 300.0);
+
+    // Bounded rounds still resume where the cap-fitted round stopped.
+    let (first_round, next) = render(Some(1600), 2);
+    assert_eq!((first_round.len(), next), (2, 2));
+
+    for off in [None, Some(0)] {
+        let (uncapped, _) = render(off, 0);
+        assert!(uncapped.iter().all(|r| r.dpi == 300.0), "{off:?}");
+        assert_eq!(uncapped[0].image.dimensions(), (2550, 3300));
+    }
 }

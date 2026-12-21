@@ -1,10 +1,10 @@
-use crate::types::{OutlineTarget, ParsedPage, ProjectedLine, Rect};
+use crate::types::{OutlineTarget, ParsedPage, ProjectedLine, Rect, TextItem};
 
-use super::blocks::{Block, PositionedBlock, paragraph_from_accum};
+use super::blocks::{Block, Cell, PositionedBlock, SpanCell, paragraph_from_accum};
 use super::headings::{
     HEADING_MAX_TEXT_CHARS, MAX_HEADING_LEVELS, heading_level_for, heading_size_of,
     is_caption_line, is_toc_title, looks_like_bold_heading, looks_like_numbered_bold_heading,
-    outline_heading_level, page_is_toc, struct_heading_level,
+    normalize_outline_text, outline_heading_match, page_is_toc, struct_heading_level,
 };
 use super::hr::detect_horizontal_rules;
 use super::inline::{
@@ -16,8 +16,9 @@ use super::lists::{
     split_ordered_marker_for_emit,
 };
 use super::paragraphs::{
-    ParaAccum, append_to_paragraph, collapse_whitespace, continues_heading, continues_list_item,
-    continues_paragraph, ends_hyphenated, ends_sentence_final, is_soft_hyphen_break,
+    ParaAccum, append_to_paragraph, collapse_whitespace, continues_heading, continues_hyphen_wrap,
+    continues_list_item, continues_paragraph, ends_hyphenated, ends_open_hyphen,
+    ends_sentence_final, is_soft_hyphen_break,
 };
 use super::repetition::is_header_or_footer;
 use super::tables::{detect_ruled_tables, detect_tables_banded, merge_table_runs};
@@ -76,10 +77,73 @@ enum Interruption {
     /// A divider rule, carrying the region of the stroke that produced it.
     Hr(crate::types::Rect),
     Figure(crate::types::ImageRef),
-    /// A ruled table detected by the global pass, already fully built. Emitted
-    /// at its top-y position like other interruptions; its lines were pulled
-    /// out of the region pipeline so it won't be re-detected per-region.
+    /// A ruled table that the global pass built, or a caption of that table.
+    /// The classifier puts it at its top y, the same as other interruptions.
+    /// The global pass removes its lines from the region pipeline, so the
+    /// region pass does not find the table again.
     Table(super::blocks::PositionedBlock),
+}
+
+#[derive(Clone, Copy)]
+struct HeadingRun<'a> {
+    level: u8,
+    last_line: usize,
+    outline: Option<&'a OutlineTarget>,
+}
+
+/// Find a complete wrapped bookmark title without consuming any lines on a
+/// partial match. The normal heading-flow checks still decide how to emit it.
+fn complete_outline_heading(
+    lines: &[ProjectedLine],
+    start: usize,
+    entry: &OutlineTarget,
+    page: &ParsedPage,
+    outline: &[OutlineTarget],
+    table_covered: &std::collections::HashSet<usize>,
+    interruptions: &[f32],
+) -> Option<usize> {
+    let title = normalize_outline_text(&entry.title);
+    let mut matched = normalize_outline_text(lines[start].text.trim());
+    if matched.is_empty() || matched == title || !title.starts_with(&matched) {
+        return None;
+    }
+    if title.chars().count() > HEADING_MAX_TEXT_CHARS {
+        return None;
+    }
+    // A short bounded lookahead avoids considering an entire paragraph as a
+    // title while supporting ordinary wrapped headings.
+    const MAX_OUTLINE_HEADING_LINES: usize = 8;
+    for end in (start + 1)..lines.len().min(start + MAX_OUTLINE_HEADING_LINES) {
+        let previous = &lines[end - 1];
+        let next = &lines[end];
+        let text = next.text.trim();
+        if text.is_empty()
+            || table_covered.contains(&end)
+            || next.all_mono
+            || next.in_figure
+            || is_rotated_line(next)
+            || decorative_divider_kind(text).is_some()
+            || parse_list_marker(text).is_some()
+            || struct_heading_level(next, &page.struct_nodes).is_some()
+            || outline_heading_match(next, page.page_height, outline, text, Some(entry)).is_some()
+            || next.bbox.y <= previous.bbox.y
+            || interruptions
+                .iter()
+                .any(|y| *y > previous.bbox.y && *y <= next.bbox.y)
+            || !continues_heading(previous, next)
+        {
+            return None;
+        }
+        matched.push(' ');
+        matched.push_str(&normalize_outline_text(text));
+        if matched == title {
+            return Some(end);
+        }
+        if !title.starts_with(&matched) {
+            return None;
+        }
+    }
+    None
 }
 
 /// Returns true if any span on the line is rotated more than ~5° off
@@ -87,12 +151,84 @@ enum Interruption {
 /// watermarks, vertical legends) from the body-size and heading-size
 /// histograms so it doesn't compete with normal-flow text for heading slots.
 pub(super) fn is_rotated_line(line: &ProjectedLine) -> bool {
-    line.spans.iter().any(|s| {
-        let r = s.rotation.abs() % 360.0;
-        // Anything more than ~5° off the horizontal axes is "rotated" for
-        // our purposes. 0° and 180° are both horizontal text.
-        !(r < 5.0 || (175.0..=185.0).contains(&r) || (355.0..=360.0).contains(&r))
+    line.spans.iter().any(|s| is_sideways(s.rotation))
+}
+
+/// Whether text at `rotation` degrees reads more than ~5° off the horizontal
+/// axes. 0° and 180° are both horizontal text.
+fn is_sideways(rotation: f32) -> bool {
+    let r = rotation.abs() % 360.0;
+    !(r < 5.0 || (175.0..=185.0).contains(&r) || (355.0..=360.0).contains(&r))
+}
+
+/// `line` without its sideways spans, when they carry less than half of its
+/// non-whitespace characters: OCR read one glyph or speck of a horizontal row
+/// at 90°, and projection put it on the row. `None` when the line has no
+/// sideways span, or is mostly sideways text and so stays margin furniture.
+/// Text, box and indent are rebuilt from the upright spans the way projection
+/// builds them; the line's other aggregates are kept.
+fn without_stray_sideways(line: &ProjectedLine) -> Option<ProjectedLine> {
+    let chars = |s: &&TextItem| s.text.chars().filter(|c| !c.is_whitespace()).count();
+    let (sideways, upright): (Vec<&TextItem>, Vec<&TextItem>) =
+        line.spans.iter().partition(|s| is_sideways(s.rotation));
+    let sideways_chars: usize = sideways.iter().map(chars).sum();
+    if sideways_chars == 0 || sideways_chars >= upright.iter().map(chars).sum() {
+        return None;
+    }
+    let mut pieces: Vec<&str> = upright.iter().map(|s| s.text.as_str()).collect();
+    if line.rtl {
+        pieces.reverse();
+    }
+    let mut text = String::new();
+    for piece in pieces {
+        if !text.is_empty() && !text.ends_with(' ') {
+            text.push(' ');
+        }
+        text.push_str(piece);
+    }
+    // The stray glyph's item leaves with it; unaligned indices are dropped rather than guessed.
+    let span_item_indices = if line.span_item_indices.len() == line.spans.len() {
+        line.spans
+            .iter()
+            .zip(&line.span_item_indices)
+            .filter(|(s, _)| !is_sideways(s.rotation))
+            .map(|(_, &i)| i)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let bbox = upright
+        .iter()
+        .map(|s| Rect {
+            x: s.x,
+            y: s.y,
+            width: s.width,
+            height: s.height,
+        })
+        .reduce(|a, b| a.union(&b))?;
+    Some(ProjectedLine {
+        text,
+        indent_x: bbox.x,
+        bbox,
+        spans: upright.into_iter().cloned().collect(),
+        span_item_indices,
+        ..line.clone()
     })
+}
+
+/// Whether the page's rotated lines are its content rather than margin furniture: they carry at
+/// least 30% of its non-whitespace characters. Banners, stamps and vertical legends are a sliver
+/// of a page; a table or figure set sideways is most of it.
+pub(super) fn rotated_text_is_content(page: &ParsedPage) -> bool {
+    let (mut rotated, mut all) = (0usize, 0usize);
+    for line in &page.projected_lines {
+        let n = line.text.chars().filter(|c| !c.is_whitespace()).count();
+        all += n;
+        if is_rotated_line(line) {
+            rotated += n;
+        }
+    }
+    all > 0 && rotated * 10 >= all * 3
 }
 
 /// Classify a single page's `ProjectedLine`s into blocks.
@@ -180,6 +316,7 @@ pub fn classify_page_with_filters(
     // Strip running header/footer lines up-front so they don't leak into
     // table detection (a repeating two-column footer would otherwise look
     // like a 2-row table) or paragraph grouping.
+
     let need_filter = !header_footer.is_empty() || !chrome_indices.is_empty();
     let filtered_owned: Vec<ProjectedLine> = if !need_filter {
         Vec::new()
@@ -198,6 +335,170 @@ pub fn classify_page_with_filters(
     } else {
         &filtered_owned
     };
+
+    // Projection appends detached footers after all body lines. Filtering keeps
+    // that order, so both slices can borrow their lines without a partition copy.
+    // Keep footers outside table detection: extending a table region can lower
+    // its validated coverage enough to reject the table.
+    let footer_start = lines
+        .iter()
+        .position(|line| line.region_path == crate::projection::NUMERIC_FOOTER_PATH)
+        .unwrap_or(lines.len());
+    let (lines, footer_lines) = lines.split_at(footer_start);
+    // Learned table model (`table_model`): its tables replace the heuristic detectors wherever
+    // they lie. A projected line whose centre falls inside a model table is that table's text:
+    // drop it from the region pipeline (so no detector re-finds it) and emit the table as a
+    // y-positioned interruption, like the global ruled pass below.
+    let mut model_tables: Vec<(f32, PositionedBlock)> = Vec::new();
+    let mut model_edits: std::collections::HashMap<usize, Option<ProjectedLine>> =
+        std::collections::HashMap::new();
+    let pboxes = if page.model_tables.is_empty() {
+        Vec::new()
+    } else {
+        line_page_boxes(page, lines)
+    };
+    for t in &page.model_tables {
+        let b = &t.bbox;
+        let (x0, y0, x1, y1) = (
+            b.x - 1.0,
+            b.y - 1.0,
+            b.x + b.width + 1.0,
+            b.y + b.height + 1.0,
+        );
+        let inside: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                // page coordinates: the model's boxes are in page space, while a projected line's
+                // box can be in the projection's reflowed space (regions re-stacked: a Federal
+                // Register page's lines sat ~780 pt below their text) - its spans keep the page's
+                let o = &pboxes[*i];
+                let (cx, cy) = (o.x + o.width / 2.0, o.y + o.height / 2.0);
+                x0 <= cx && cx <= x1 && y0 <= cy && cy <= y1
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if inside.is_empty() {
+            continue;
+        }
+        // a header band printed just above the table joins it (table_fix::absorb_header_band)
+        let mut grid = t.grid.clone();
+        // (text item, centre) of each span the table covers, to link to its cell
+        let mut covered: Vec<(usize, f32, f32)> = Vec::new();
+        for i in super::table_fix::absorb_header_band(&mut grid, lines, &pboxes, &model_edits) {
+            model_edits.insert(i, None);
+            let l = &lines[i];
+            if l.span_item_indices.len() == l.spans.len() {
+                for (sp, &item) in l.spans.iter().zip(&l.span_item_indices) {
+                    if !sp.text.trim().is_empty() {
+                        covered.push((item, sp.x + sp.width / 2.0, sp.y + sp.height / 2.0));
+                    }
+                }
+            }
+        }
+        let t = &crate::table_model::ModelTable {
+            bbox: t.bbox.clone(),
+            grid,
+        };
+        // Grid text is matched back to the lines span by span, as multisets of `text_char`s (cell
+        // and span word boundaries differ, and combining marks split "words"): covered spans are
+        // the table's, any span whose text the model left outside the table survives as a
+        // (reduced) line, so nothing is silently dropped and nothing is emitted twice.
+        let mut pool: std::collections::HashMap<char, usize> = std::collections::HashMap::new();
+        for c in &t.grid.cells {
+            for ch in c.text.chars().filter(|&ch| text_char(ch)) {
+                *pool.entry(ch).or_default() += 1;
+            }
+        }
+        let mut edits: Vec<(usize, Option<ProjectedLine>)> = Vec::new();
+        for &i in &inside {
+            let line = &lines[i];
+            let aligned = line.span_item_indices.len() == line.spans.len();
+            let mut rest: Vec<usize> = Vec::new();
+            for (k, sp) in line.spans.iter().enumerate() {
+                let mut need: std::collections::HashMap<char, usize> =
+                    std::collections::HashMap::new();
+                // dot leaders ("RIDING WEAR······10.1") are not cell text: the table drops them
+                for ch in strip_leader_runs(&sp.text)
+                    .chars()
+                    .filter(|&ch| text_char(ch))
+                {
+                    *need.entry(ch).or_default() += 1;
+                }
+                if need
+                    .iter()
+                    .all(|(ch, &n)| pool.get(ch).is_some_and(|&have| have >= n))
+                {
+                    for (ch, n) in need {
+                        *pool.get_mut(&ch).unwrap() -= n;
+                    }
+                    if aligned && !sp.text.trim().is_empty() {
+                        let (cx, cy) = (sp.x + sp.width / 2.0, sp.y + sp.height / 2.0);
+                        covered.push((line.span_item_indices[k], cx, cy));
+                    }
+                } else {
+                    rest.push(k);
+                }
+            }
+            if rest.len() == line.spans.len() {
+                continue;
+            }
+            edits.push((i, residual_line(line, &rest)));
+        }
+        if edits.is_empty() {
+            continue;
+        }
+        let (mut rows, header_rows) = t.grid.to_span_rows();
+        link_cells_to_items(&mut rows, &covered);
+        // placed in the flow at its first line's (projected) position, which equals b.y unless
+        // the projection moved the region
+        let flow_y = inside
+            .iter()
+            .map(|&i| lines[i].bbox.y)
+            .fold(f32::INFINITY, f32::min)
+            .min(if inside.is_empty() {
+                b.y
+            } else {
+                f32::INFINITY
+            });
+        model_tables.push((
+            flow_y,
+            PositionedBlock::new(Block::MergedTable { rows, header_rows }, Some(b.clone())),
+        ));
+        // Leftover text inside the table's box is emitted in place as plain paragraphs: handed
+        // back to the region pipeline it can be re-detected as a table spanning (and swallowing)
+        // the model's own.
+        for (i, rest) in edits {
+            if let Some(l) = rest {
+                let y = l.bbox.y;
+                let text = super::inline::escape_inline(&l.text);
+                let block = Block::Paragraph {
+                    text,
+                    bold: l.all_bold,
+                    italic: l.all_italic,
+                };
+                let mut pb = PositionedBlock::new(block, Some(l.bbox.clone()));
+                pb.text_item_indices = l.span_item_indices.clone();
+                model_tables.push((y, pb));
+            }
+            model_edits.insert(i, None);
+        }
+    }
+    let model_owned: Option<Vec<ProjectedLine>> = if model_edits.is_empty() {
+        None
+    } else {
+        Some(
+            lines
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| match model_edits.get(&i) {
+                    Some(edit) => edit.clone(),
+                    None => Some(l.clone()),
+                })
+                .collect(),
+        )
+    };
+    let lines: &[ProjectedLine] = model_owned.as_deref().unwrap_or(lines);
 
     // Global ruled-table pass. `detect_ruled_tables` is otherwise called per
     // xy_cut leaf, but a ruled table whose rows scatter across several leaves
@@ -268,11 +569,39 @@ pub fn classify_page_with_filters(
         if table_column_count(&run.block) < 2 {
             continue;
         }
+        let own: Vec<ProjectedLine> = consumed.iter().map(|&i| lines[i].clone()).collect();
+        if model_vetoes_table(page, &own) {
+            continue;
+        }
         let top_y = consumed
             .iter()
             .map(|&i| lines[i].bbox.y)
             .fold(f32::INFINITY, f32::min);
-        global_ruled_tables.push((top_y, PositionedBlock::new(run.block, run.bbox)));
+        // The run's interstitials (a caption above a ruled grid, see
+        // `tables::take_title_rows`) come from consumed lines, so they print
+        // here, above the table. The sort below is stable, so they stay first.
+        for note in run
+            .interstitials
+            .iter()
+            .filter(|n| !n.text.trim().is_empty())
+        {
+            global_ruled_tables.push((
+                top_y,
+                PositionedBlock::sourced(
+                    Block::Paragraph {
+                        text: escape_inline(&collapse_whitespace(&note.text)),
+                        bold: false,
+                        italic: false,
+                    },
+                    note.bbox.clone(),
+                    note.text_item_indices.clone(),
+                ),
+            ));
+        }
+        global_ruled_tables.push((
+            top_y,
+            PositionedBlock::sourced(run.block, run.bbox, run.item_indices),
+        ));
         global_ruled_consumed.extend(consumed);
     }
     let global_ruled_owned: Option<Vec<ProjectedLine>> = if global_ruled_consumed.is_empty() {
@@ -297,7 +626,10 @@ pub fn classify_page_with_filters(
     // TOC pages are skipped: their split number/title/page-number leaves
     // baseline-align perfectly and fuse into a convincing-but-wrong table.
     let mut cross_merged_owned: Option<Vec<ProjectedLine>> = None;
-    let mut cross_region_runs: Vec<(Vec<u16>, Vec<super::tables::TableRun>)> = Vec::new();
+    // Paths are not unique: separate merges can share an ancestor.
+    // Cache against the exact fused line range, updating it after each splice.
+    let mut cross_region_runs: Vec<(std::ops::Range<usize>, Vec<super::tables::TableRun>)> =
+        Vec::new();
     for _ in 0..3 {
         if toc_page {
             break;
@@ -308,10 +640,26 @@ pub fn classify_page_with_filters(
         };
         let mut next: Vec<ProjectedLine> = Vec::with_capacity(cur.len());
         next.extend_from_slice(&cur[..m.start]);
-        let merged_path = m.merged[0].region_path.clone();
+        let merged_start = m.start + m.before.len();
+        let merged_end = merged_start + m.merged.len();
+        let spliced_end = merged_end + m.after.len();
+        next.extend(m.before);
         next.extend(m.merged);
+        next.extend(m.after);
         next.extend_from_slice(&cur[m.end..]);
-        cross_region_runs.push((merged_path, m.runs));
+        cross_region_runs.retain_mut(|(range, _)| {
+            if range.end <= m.start {
+                true
+            } else if range.start >= m.end {
+                range.start = spliced_end + (range.start - m.end);
+                range.end = spliced_end + (range.end - m.end);
+                true
+            } else {
+                // A later merge consumed these rows; its runs replace theirs.
+                false
+            }
+        });
+        cross_region_runs.push((merged_start..merged_end, m.runs));
         cross_merged_owned = Some(next);
     }
     let lines: &[ProjectedLine] = cross_merged_owned.as_deref().unwrap_or(lines);
@@ -332,7 +680,14 @@ pub fn classify_page_with_filters(
         while s < lines.len() {
             let path = &lines[s].region_path;
             let mut e = s + 1;
-            while e < lines.len() && lines[e].region_path == *path {
+            // Adjacent merges may share a path. Keep their validated table
+            // slices separate so each exact-range cache remains usable.
+            while e < lines.len()
+                && lines[e].region_path == *path
+                && !cross_region_runs
+                    .iter()
+                    .any(|(range, _)| range.start == e || range.end == e)
+            {
                 e += 1;
             }
             region_ranges.push((s, e));
@@ -354,6 +709,7 @@ pub fn classify_page_with_filters(
             all_interruptions.push((r.bbox.y, Interruption::Figure(r.clone())));
         }
     }
+    global_ruled_tables.extend(model_tables);
     for (y, block) in global_ruled_tables {
         all_interruptions.push((y, Interruption::Table(block)));
     }
@@ -409,7 +765,7 @@ pub fn classify_page_with_filters(
         let region_start = blocks.len();
         let precomputed_tables = cross_region_runs
             .iter()
-            .find(|(path, _)| *path == lines[rstart].region_path)
+            .find(|(range, _)| *range == (rstart..rend))
             .map(|(_, runs)| runs.clone());
         let region_blocks = classify_region(
             region_lines,
@@ -435,7 +791,31 @@ pub fn classify_page_with_filters(
         interrupt_cursor += 1;
     }
 
-    stitch_regions(blocks, &region_boundaries)
+    // Appending here gives the footer its own final paragraph, outside table
+    // detection and cross-column paragraph continuation.
+    let mut blocks = stitch_regions(blocks, &region_boundaries);
+    for b in blocks.iter_mut() {
+        // A table with covered cells gets its clean-up and its decorations in
+        // `merge_spanned_tables`, after the repeated-header split.
+        if super::table_fix::has_covered_cells(&b.block) {
+            super::table_fix::defer_fix(&mut b.block);
+        } else {
+            super::table_fix::fix_block(&mut b.block);
+            super::table_fix::decorate_table_cells(&mut b.block, &page.text_items);
+        }
+    }
+    blocks.extend(footer_lines.iter().map(|line| {
+        PositionedBlock::sourced(
+            Block::Paragraph {
+                text: line.text.clone(),
+                bold: false,
+                italic: false,
+            },
+            Some(line.bbox.clone()),
+            line.span_item_indices.clone(),
+        )
+    }));
+    blocks
 }
 
 /// Turn an interruption into a positioned block. Both the page-level walker
@@ -463,7 +843,7 @@ fn positioned_interruption(kind: Interruption) -> PositionedBlock {
 #[derive(Default)]
 struct FlowState {
     paragraph: Option<ParaAccum>,
-    code: Option<(Vec<String>, Option<Rect>)>,
+    code: Option<(Vec<String>, Option<Rect>, Vec<usize>)>,
     list_base_indent: Option<f32>,
     last_list_item_idx: Option<usize>,
     last_list_line: Option<usize>,
@@ -480,21 +860,69 @@ impl FlowState {
 
     /// Emit the active paragraph (if it has non-blank content) and clear it.
     fn flush_paragraph(&mut self, blocks: &mut Vec<PositionedBlock>) {
-        if let Some(acc) = self.paragraph.take()
+        if let Some(mut acc) = self.paragraph.take()
             && !acc.raw.trim().is_empty()
         {
             let bbox = acc.bbox.clone();
-            blocks.push(PositionedBlock::new(paragraph_from_accum(acc), bbox));
+            let items = std::mem::take(&mut acc.item_indices);
+            blocks.push(PositionedBlock::sourced(
+                paragraph_from_accum(acc),
+                bbox,
+                items,
+            ));
         }
     }
 
     /// Emit the active code run (if non-empty) and clear it.
     fn flush_code(&mut self, blocks: &mut Vec<PositionedBlock>) {
-        if let Some((lines, bbox)) = self.code.take()
+        if let Some((lines, bbox, items)) = self.code.take()
             && !lines.is_empty()
         {
             let lang = detect_code_language(&lines);
-            blocks.push(PositionedBlock::new(Block::CodeBlock { lines, lang }, bbox));
+            // Monospace body text (typewriter / Courier documents, forms, catalogues) is not code: emit it as
+            // paragraphs, breaking where a line ends a sentence and the next starts a new one. Fencing it kept
+            // every hard line break and a guessed language tag.
+            if lang.is_none() && mono_run_reads_as_prose(&lines) {
+                let mut para: Vec<&str> = Vec::new();
+                let flush = |para: &mut Vec<&str>, blocks: &mut Vec<PositionedBlock>| {
+                    if !para.is_empty() {
+                        let text = super::inline::escape_inline(&para.join(" "));
+                        blocks.push(PositionedBlock::new(
+                            Block::Paragraph {
+                                text,
+                                bold: false,
+                                italic: false,
+                            },
+                            bbox.clone(),
+                        ));
+                        para.clear();
+                    }
+                };
+                for l in lines.iter().map(|l| l.trim()) {
+                    if l.is_empty() {
+                        flush(&mut para, blocks);
+                        continue;
+                    }
+                    let starts_new = l.chars().next().is_some_and(|c| {
+                        c.is_uppercase() || c.is_ascii_digit() || "•-*".contains(c)
+                    });
+                    if starts_new
+                        && para
+                            .last()
+                            .is_some_and(|p| p.ends_with(['.', '!', '?', ':', ')']))
+                    {
+                        flush(&mut para, blocks);
+                    }
+                    para.push(l);
+                }
+                flush(&mut para, blocks);
+                return;
+            }
+            blocks.push(PositionedBlock::sourced(
+                Block::CodeBlock { lines, lang },
+                bbox,
+                items,
+            ));
         }
     }
 
@@ -539,7 +967,10 @@ fn classify_region(
 ) -> Vec<PositionedBlock> {
     let mut blocks: Vec<PositionedBlock> = Vec::new();
     let mut state = FlowState::default();
-    let mut heading_run: Option<(u8, usize)> = None;
+    let mut heading_run: Option<HeadingRun<'_>> = None;
+    let rotated_content = rotated_text_is_content(page);
+    // (first line, last line, outline level) for a fully verified title.
+    let mut outline_heading_run: Option<(usize, usize, u8)> = None;
     // Track whether we've already emitted a TOC title on this page. Once seen,
     // any subsequent line matching `is_toc_title` (e.g. "Index", "List of
     // Figures") is a TOC entry pointing at that chapter, not another title,
@@ -550,10 +981,85 @@ fn classify_region(
     // graphics are still consulted for ruled-table detection because path
     // objects are page-coordinate; the detector intersects them against the
     // sub-list's line bboxes anyway.
-    let ruled_runs = detect_ruled_tables(lines, rule_segments, page.page_width, page.page_height);
-    let borderless_runs = precomputed_tables
-        .unwrap_or_else(|| detect_tables_banded(lines, rule_segments, page.page_height));
-    let table_runs = merge_table_runs(ruled_runs, borderless_runs);
+    // When the learned table model ran on the page (it labels every unit), its tables already
+    // replace the heuristics where they lie; elsewhere the heuristic detectors can still fire on
+    // text the model judged not to be a table (multi-column prose read as a grid).
+    // There only tables whose cells don't read as prose columns are kept (`Smart`).
+    let heuristic = heuristic_tables_mode(page);
+    let ruled_runs = match heuristic {
+        // bordered text panels read as ruled tables too: same prose test as the borderless runs
+        // A run with merged cells (`filled_without_merges` is `Some`) passed this
+        // test on its build without merges (see `build_ruled_table_from`). Its
+        // merged cells hold more words, so the test does not read them.
+        HeuristicTables::Smart => {
+            detect_ruled_tables(lines, rule_segments, page.page_width, page.page_height)
+                .into_iter()
+                .filter(|run| {
+                    run.filled_without_merges.is_some() || !table_block_is_prose(&run.block)
+                })
+                .collect()
+        }
+        HeuristicTables::On => {
+            detect_ruled_tables(lines, rule_segments, page.page_width, page.page_height)
+        }
+    };
+    // Invalid cached spans must be redetected from these lines, not clamped:
+    // stale cells could silently replace unrelated text.
+    let precomputed_tables = precomputed_tables
+        .filter(|runs| runs.iter().all(|r| r.start < r.end && r.end <= lines.len()));
+    let borderless_runs = match heuristic {
+        HeuristicTables::On => precomputed_tables
+            .unwrap_or_else(|| detect_tables_banded(lines, rule_segments, page.page_height)),
+        // keep the borderless detector's tables unless their cells read as prose columns
+        HeuristicTables::Smart => precomputed_tables
+            .unwrap_or_else(|| detect_tables_banded(lines, rule_segments, page.page_height))
+            .into_iter()
+            .filter(|run| !table_block_is_prose(&run.block))
+            .collect(),
+    };
+    // A table that carries under 70% of the text of the lines it spans loses
+    // the rest, since the loop below skips the span. Handing back lines no
+    // cell took a word from cannot help when every line shares a word with
+    // the cells, so such a run is read as text: every value kept, no grid.
+    let (table_runs, vetoed): (Vec<_>, Vec<_>) = merge_table_runs(ruled_runs, borderless_runs)
+        .into_iter()
+        .filter(|run| run.start < run.end && run.end <= lines.len())
+        .filter(|run| {
+            super::tables::run_text_kept(run, lines)
+                .is_none_or(|kept| kept >= super::tables::TABLE_MIN_TEXT_KEPT)
+        })
+        .partition(|run| {
+            heuristic != HeuristicTables::Smart
+                || !model_vetoes_table(page, &lines[run.start..run.end])
+        });
+    // A vetoed grid of side-by-side text lists reads column by column, not across the gutter
+    // (once: the reordered lines are not reordered again).
+    thread_local! {
+        static REORDERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if let Some(reordered) = (!REORDERED.with(|r| r.get()))
+        .then(|| {
+            vetoed
+                .iter()
+                .find_map(|run| vetoed_columns_reordered(lines, run))
+        })
+        .flatten()
+    {
+        REORDERED.with(|r| r.set(true));
+        let blocks = classify_region(
+            &reordered,
+            interruptions,
+            page,
+            rule_segments,
+            heading_map,
+            outline,
+            toc_page,
+            debug,
+            None,
+        );
+        REORDERED.with(|r| r.set(false));
+        return blocks;
+    }
 
     // Region-wide pre-pass: which line indices carry a lettered/roman marker
     // (`a.`, `i.`) that belongs to a confirmed sequential list run. Only these
@@ -587,12 +1093,34 @@ fn classify_region(
             .iter()
             .any(|(top, bot)| y >= *top - 2.0 && y <= *bot + 2.0)
     };
+    // Figures and rules inside a table's band would split it, so they go. A table never does:
+    // its lines were already pulled out of the flow, so dropping it loses them (a TableNet table
+    // whose band a smaller heuristic table overlaps vanished from the page).
     let mut region_interruptions: Vec<(f32, Interruption)> = interruptions
         .into_iter()
-        .filter(|(y, _)| !in_table_band(*y))
+        .filter(|(y, kind)| matches!(kind, Interruption::Table(_)) || !in_table_band(*y))
         .collect();
     region_interruptions.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let interruption_positions: Vec<f32> = region_interruptions.iter().map(|(y, _)| *y).collect();
     let mut interruptions = region_interruptions.into_iter().peekable();
+
+    // Outside tables, a line whose only sideways text is a stray OCR glyph
+    // renders without it, instead of being skipped below as margin furniture.
+    // Table runs were detected on the lines as projected and keep them.
+    let upright: Vec<(usize, ProjectedLine)> = lines
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !rotated_content && !table_covered.contains(i))
+        .filter_map(|(i, line)| without_stray_sideways(line).map(|u| (i, u)))
+        .collect();
+    let upright_owned: Option<Vec<ProjectedLine>> = (!upright.is_empty()).then(|| {
+        let mut owned = lines.to_vec();
+        for (i, line) in upright {
+            owned[i] = line;
+        }
+        owned
+    });
+    let lines: &[ProjectedLine] = upright_owned.as_deref().unwrap_or(lines);
 
     let mut idx = 0;
     while idx < lines.len() {
@@ -605,7 +1133,17 @@ fn classify_region(
             state.flush_paragraph(&mut blocks);
             state.flush_code(&mut blocks);
             state.reset_list();
-            let run = table_iter.next().unwrap();
+            let mut run = table_iter.next().unwrap();
+            // Lines in the span that no cell took a word from (a note under
+            // the table, a column the grid left out) go the same way.
+            let left_out = super::tables::lines_left_out(&run, lines);
+            run.interstitials.extend(left_out.into_iter().map(|i| {
+                Cell::sourced(
+                    lines[i].text.clone(),
+                    lines[i].bbox.clone(),
+                    super::tables::line_items_in_reading_order(&lines[i]),
+                )
+            }));
             // Prose lines the run stepped over between its header and body
             // sit inside `[run.start, run.end)`, which this loop skips — emit
             // each as its own paragraph ahead of the table so the text isn't
@@ -615,16 +1153,21 @@ fn classify_region(
                 if note.text.is_empty() {
                     continue;
                 }
-                blocks.push(PositionedBlock::new(
+                blocks.push(PositionedBlock::sourced(
                     Block::Paragraph {
                         text: escape_inline(&collapse_whitespace(&note.text)),
                         bold: false,
                         italic: false,
                     },
                     note.bbox,
+                    note.text_item_indices,
                 ));
             }
-            blocks.push(PositionedBlock::new(run.block, run.bbox));
+            blocks.push(PositionedBlock::sourced(
+                run.block,
+                run.bbox,
+                run.item_indices,
+            ));
             idx = run.end;
             continue;
         }
@@ -639,8 +1182,10 @@ fn classify_region(
         }
         // Skip rotated text (vertical sidebars, arXiv banners, watermarks).
         // Including it would either inject a paragraph of disconnected
-        // characters or be misclassified as a heading.
-        if is_rotated_line(line) {
+        // characters or be misclassified as a heading. Not when rotated text
+        // is the page's content (a table or figure set sideways): projection
+        // has already turned it upright, and skipping it drops the page.
+        if is_rotated_line(line) && !rotated_content {
             continue;
         }
         if debug {
@@ -665,6 +1210,7 @@ fn classify_region(
             let code = state.code.get_or_insert_with(Default::default);
             code.0.push(line.text.trim_end().to_string());
             Rect::extend(&mut code.1, &line.bbox);
+            code.2.extend_from_slice(&line.span_item_indices);
             continue;
         }
         // Any non-mono line ends the current code block (if any).
@@ -678,9 +1224,10 @@ fn classify_region(
             state.reset_list();
             heading_run = None;
             if is_rule {
-                blocks.push(PositionedBlock::new(
+                blocks.push(PositionedBlock::sourced(
                     Block::HorizontalRule,
                     Some(line.bbox.clone()),
+                    line.span_item_indices.clone(),
                 ));
             }
             if debug {
@@ -706,13 +1253,29 @@ fn classify_region(
         // Promoting them to `##` shreds the document's heading structure (a
         // TOC page is just `# Contents`). Tagged-PDF struct levels are explicit
         // and still win.
-        let outline_level = tagged_level.or_else(|| {
-            if toc_suppress {
-                None
-            } else {
-                outline_heading_level(line, page.page_height, outline, text)
-            }
-        });
+        let outline_match = if tagged_level.is_none() && !toc_suppress {
+            outline_heading_match(line, page.page_height, outline, text, None)
+        } else {
+            None
+        };
+        if let Some(entry) = outline_match
+            && let Some(end) = complete_outline_heading(
+                lines,
+                line_idx,
+                entry,
+                page,
+                outline,
+                &table_covered,
+                &interruption_positions,
+            )
+        {
+            outline_heading_run = Some((line_idx, end, entry.level));
+        }
+        let continuation_level = outline_heading_run
+            .and_then(|(start, end, level)| (line_idx > start && line_idx <= end).then_some(level));
+        let outline_level = tagged_level
+            .or_else(|| outline_match.map(|entry| entry.level))
+            .or(continuation_level);
         // Rotated lines (margin stamps like a sideways "arXiv:…" watermark) are
         // excluded from `build_heading_map`, but their size can still coincide
         // with a map entry built from horizontal text. Suppress font-size
@@ -780,6 +1343,12 @@ fn classify_region(
             let mid_word_wrap = text.trim_end().ends_with('-');
             !(has_mid_sentence && mid_word_wrap)
         });
+        // On a page whose sizes are estimated from box heights (scans, OCR) a line ending in an
+        // attached hyphen is the first half of a token, not a finished heading: promoted, it
+        // splits the token across a heading and the paragraph below ("…pyridine-3-" /
+        // "carbonitrile 4a …"). Left in the paragraph, the join keeps it whole.
+        let open_hyphen_scan = line.font_size_is_estimated && ends_open_hyphen(text);
+        let size_level = size_level.filter(|_| !open_hyphen_scan);
         // A standalone "Contents" / "Table of Contents" / "Index" line is
         // almost always a real H1, even when `page_is_toc` is false — many
         // TOCs list entries without inline trailing page numbers, so the
@@ -789,8 +1358,50 @@ fn classify_region(
         if is_first_toc_title {
             toc_title_emitted = true;
         }
+        // Learned block classes (joint layout model): a confident "text" call demotes a
+        // font-size heading, a confident heading call promotes a line no size rule caught (scans
+        // with no font sizes, body-size headings). Tagged / outline levels stay authoritative.
+        let model = model_heading(page, line);
+        // a promoted line must not be the next line of the paragraph above (a wrapped sentence's
+        // tail or a continuation line the model scored as heading-like)
+        let continues_live_paragraph = state
+            .paragraph
+            .as_ref()
+            .map(|p| &p.last)
+            .or(state.last_list_line.map(|i| &lines[i]))
+            .is_some_and(|p| continues_paragraph(p, line));
+        // Demotion trusts the model over the font only where the font is weak evidence: a
+        // height-estimated size (scans, OCR) jitters into the heading map, while a real Tf size
+        // well above body is a heading the model may simply not know the style of (question
+        // headings, slide titles).
+        let demote = model.is_some_and(|m| m.0 <= m.3) && line.font_size_is_estimated;
+        let size_level = size_level.filter(|_| !demote);
+        let model_level = model
+            .filter(|&(ph, _, promote, _)| {
+                outline_level.is_none()
+                    && size_level.is_none()
+                    && !toc_suppress
+                    && ph >= promote
+                    && text.chars().count() <= HEADING_MAX_TEXT_CHARS
+                    && !is_caption_line(text)
+                    && !continues_live_paragraph
+                    // a sentence's end, or a ")" closing a "(" on an earlier line, is prose torn
+                    // from a paragraph, not a heading
+                    && !ends_sentence_final(text)
+                    && !open_hyphen_scan
+                    && text.matches(')').count() <= text.matches('(').count()
+            })
+            .map(|(ph, pt, _, _)| {
+                if pt * 2.0 > ph {
+                    1
+                } else {
+                    heading_level_for(heading_size_of(line), heading_map)
+                        .unwrap_or((heading_map.len() as u8 + 1).clamp(1, MAX_HEADING_LEVELS as u8))
+                }
+            });
         let level = outline_level
             .or(size_level)
+            .or(model_level)
             .or(toc_title_level)
             .map(|l| l.clamp(1, MAX_HEADING_LEVELS as u8));
         let mut demoted_heading = false;
@@ -815,8 +1426,8 @@ fn classify_region(
         if level.is_none()
             && cont_looks_like_heading
             && heading_directly_above
-            && let Some((run_level, run_idx)) = heading_run.as_ref()
-            && continues_heading(&lines[*run_idx], line)
+            && let Some(run) = heading_run
+            && continues_heading(&lines[run.last_line], line)
             && let Some(PositionedBlock {
                 block:
                     Block::Heading {
@@ -824,32 +1435,44 @@ fn classify_region(
                         text: htext,
                     },
                 bbox: heading_bbox,
-                ..
+                text_item_indices: heading_items,
             }) = blocks.last_mut()
-            && *last_level == *run_level
+            && *last_level == run.level
         {
             // The continuation line is part of the same heading.
             Rect::extend(heading_bbox, &line.bbox);
             let combined_chars = htext.chars().count() + 1 + text.chars().count();
             if combined_chars <= HEADING_MAX_TEXT_CHARS {
-                let run_level = *run_level;
                 if debug {
                     eprintln!(
                         "[MD heading-wrap-uncond] merge h{} '{}' <- '{}' (prev_idx={} cur_idx={} combined={})",
-                        run_level,
+                        run.level,
                         htext.chars().take(40).collect::<String>(),
                         text.chars().take(60).collect::<String>(),
-                        run_idx,
+                        run.last_line,
                         line_idx,
                         combined_chars
                     );
                 }
                 append_inline_continuation(htext, text, &collapse_whitespace(text));
-                heading_run = Some((run_level, line_idx));
+                heading_items.extend_from_slice(&line.span_item_indices);
+                heading_run = Some(HeadingRun {
+                    last_line: line_idx,
+                    ..run
+                });
                 continue;
             }
         }
         if let Some(level) = level {
+            // Only a complete match to a different bookmark is an unambiguous
+            // new heading; preserve the normal fallback for partial matches.
+            let starts_new_outline = heading_run
+                .and_then(|run| run.outline)
+                .zip(outline_match)
+                .is_some_and(|(previous, current)| {
+                    !std::ptr::eq(previous, current)
+                        && normalize_outline_text(text) == normalize_outline_text(&current.title)
+                });
             // Merge a wrapped continuation into the heading directly above when
             // it flows as one block: same level, the heading is still the last
             // emitted block, and the line continues the paragraph. A real
@@ -857,16 +1480,20 @@ fn classify_region(
             // so only a genuinely multi-line heading/caption merges here.
             // Without `heading_directly_above`, demotion below would overwrite
             // the pending paragraph and drop its text.
+            // Two lines matching different bookmarks begin distinct headings.
             if heading_directly_above
-                && let Some((run_level, run_idx)) = heading_run.as_ref()
-                && *run_level == level
-                && continues_heading(&lines[*run_idx], line)
+                && !starts_new_outline
+                && let Some(run) = heading_run
+                && run.level == level
+                && continues_heading(&lines[run.last_line], line)
                 && let Some(PositionedBlock {
                     block:
                         Block::Heading {
                             level: last_level,
                             text: htext,
                         },
+                    text_item_indices: heading_items,
+                    bbox: heading_bbox,
                     ..
                 }) = blocks.last_mut()
                 && *last_level == level
@@ -883,19 +1510,26 @@ fn classify_region(
                 let combined_chars = htext.chars().count() + 1 + text.chars().count();
                 if combined_chars > HEADING_MAX_TEXT_CHARS {
                     let demoted = std::mem::take(htext);
+                    let item_indices = std::mem::take(heading_items);
                     blocks.pop();
                     state.paragraph = Some(ParaAccum {
                         raw: demoted.clone(),
                         inline: demoted,
-                        last: lines[*run_idx].clone(),
+                        last: lines[run.last_line].clone(),
                         uniform: None,
-                        bbox: Some(lines[*run_idx].bbox.clone()),
+                        bbox: Some(lines[run.last_line].bbox.clone()),
+                        item_indices,
                     });
                     heading_run = None;
                     demoted_heading = true;
                 } else {
+                    Rect::extend(heading_bbox, &line.bbox);
                     append_inline_continuation(htext, text, &collapse_whitespace(text));
-                    heading_run = Some((level, line_idx));
+                    heading_items.extend_from_slice(&line.span_item_indices);
+                    heading_run = Some(HeadingRun {
+                        last_line: line_idx,
+                        ..run
+                    });
                     continue;
                 }
             }
@@ -911,14 +1545,19 @@ fn classify_region(
                         line.dominant_font_size,
                     );
                 }
-                blocks.push(PositionedBlock::new(
+                blocks.push(PositionedBlock::sourced(
                     Block::Heading {
                         level,
                         text: collapse_whitespace(text),
                     },
                     Some(line.bbox.clone()),
+                    line.span_item_indices.clone(),
                 ));
-                heading_run = Some((level, line_idx));
+                heading_run = Some(HeadingRun {
+                    level,
+                    last_line: line_idx,
+                    outline: outline_match,
+                });
                 continue;
             }
         }
@@ -959,12 +1598,13 @@ fn classify_region(
                 state.flush_paragraph(&mut blocks);
                 state.reset_list();
                 let level = (heading_map.len() as u8 + 1).clamp(1, MAX_HEADING_LEVELS as u8);
-                blocks.push(PositionedBlock::new(
+                blocks.push(PositionedBlock::sourced(
                     Block::Heading {
                         level,
                         text: collapse_whitespace(text),
                     },
                     Some(line.bbox.clone()),
+                    line.span_item_indices.clone(),
                 ));
                 continue;
             }
@@ -981,7 +1621,7 @@ fn classify_region(
             // which still contain the marker span — render the line and then
             // peel the marker off the front of the rendered string.
             let item_text = render_list_item_text(line, &marker, rest);
-            blocks.push(PositionedBlock::new(
+            blocks.push(PositionedBlock::sourced(
                 Block::ListItem {
                     ordered,
                     marker,
@@ -991,6 +1631,7 @@ fn classify_region(
                     italic: false,
                 },
                 Some(line.bbox.clone()),
+                line.span_item_indices.clone(),
             ));
             continue;
         }
@@ -1013,6 +1654,8 @@ fn classify_region(
             append_inline_continuation(prev_text, text, &cont_inline);
             // The wrapped line belongs to the same item, so it grows its box.
             Rect::extend(&mut item.bbox, &line.bbox);
+            item.text_item_indices
+                .extend_from_slice(&line.span_item_indices);
             state.last_list_line = Some(line_idx);
             continue;
         }
@@ -1028,7 +1671,10 @@ fn classify_region(
             .map(|p| &p.last)
             .or(state.last_list_line.map(|i| &lines[i]));
         let next_for_gap = lines.get(idx);
-        if !toc_suppress && looks_like_bold_heading(line, prev_for_gap, next_for_gap) {
+        if !toc_suppress
+            && looks_like_bold_heading(line, prev_for_gap, next_for_gap)
+            && !model_heading(page, line).is_some_and(|m| m.0 <= m.3)
+        {
             state.flush_paragraph(&mut blocks);
             state.reset_list();
             // Level: one deeper than the deepest size-based level we already
@@ -1044,21 +1690,29 @@ fn classify_region(
                     line.dominant_font_size,
                 );
             }
-            blocks.push(PositionedBlock::new(
+            blocks.push(PositionedBlock::sourced(
                 Block::Heading {
                     level,
                     text: collapse_whitespace(text),
                 },
                 Some(line.bbox.clone()),
+                line.span_item_indices.clone(),
             ));
             // Arm the heading_run so a wrapped continuation on the next line
             // merges into this heading instead of emitting as a second one.
-            heading_run = Some((level, line_idx));
+            heading_run = Some(HeadingRun {
+                level,
+                last_line: line_idx,
+                outline: None,
+            });
             continue;
         }
 
         match state.paragraph.as_mut() {
-            Some(acc) if continues_paragraph(&acc.last, line) => {
+            Some(acc)
+                if continues_paragraph(&acc.last, line)
+                    || continues_hyphen_wrap(&acc.last, line) =>
+            {
                 append_to_paragraph(acc, line);
             }
             _ => {
@@ -1066,11 +1720,11 @@ fn classify_region(
                 state.reset_list();
                 let inline = render_line_inline(line);
                 let raw = collapse_whitespace(text);
-                // Strike has no block-level Paragraph flag, so a struck line
-                // must keep the per-line `inline` rendering (which emits `~~…~~`)
+                // Strike, underline, mono, and script have no block-level Paragraph flag,
+                // so a line carrying any of them must keep the per-line `inline` rendering
                 // rather than take the uniform raw-text fast path.
                 let uniform = line_uniform_style(line)
-                    .filter(|s| !s.strike)
+                    .filter(|s| !s.strike && !s.underline && !s.mono && !s.sup && !s.sub)
                     .map(|s| (s.bold, s.italic));
                 state.paragraph = Some(ParaAccum {
                     raw,
@@ -1078,6 +1732,7 @@ fn classify_region(
                     bbox: Some(line.bbox.clone()),
                     last: line.clone(),
                     uniform,
+                    item_indices: line.span_item_indices.clone(),
                 });
             }
         }
@@ -1131,6 +1786,46 @@ fn is_divider_symbol(c: char) -> bool {
 /// strong, language-specific signals; otherwise `None` (bare fence). This
 /// feeds markdown consumers that key off the language tag (e.g. syntax
 /// highlighting).
+/// A monospace run that reads as prose rather than code: lines of several words, almost no code punctuation.
+fn mono_run_reads_as_prose(lines: &[String]) -> bool {
+    let nonempty: Vec<&str> = lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if nonempty.is_empty() {
+        return false;
+    }
+    // CJK prose sets every character full-width, so it reads as monospace, and has no spaces to
+    // count words by: a run that is largely CJK text is prose, never code
+    let (cjk, visible) = nonempty.iter().flat_map(|l| l.chars()).filter(|c| !c.is_whitespace()).fold(
+        (0usize, 0usize),
+        |(k, n), c| {
+            let is_cjk = matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}' | '\u{FF00}'..='\u{FFEF}');
+            (k + is_cjk as usize, n + 1)
+        },
+    );
+    if visible > 0 && cjk * 10 >= visible * 3 {
+        return true;
+    }
+    let words: usize = nonempty.iter().map(|l| l.split_whitespace().count()).sum();
+    let chars: usize = nonempty
+        .iter()
+        .map(|l| l.chars().filter(|c| !c.is_whitespace()).count())
+        .sum();
+    let symbols: usize = nonempty
+        .iter()
+        .map(|l| l.chars().filter(|c| "{}[];=<>|\\$^~`".contains(*c)).count())
+        .sum();
+    let wordy_lines = nonempty
+        .iter()
+        .filter(|l| l.split_whitespace().count() >= 4)
+        .count();
+    (words as f32 / nonempty.len() as f32) >= 4.0
+        && (symbols as f32) < 0.02 * chars as f32
+        && wordy_lines * 2 >= nonempty.len()
+}
+
 fn detect_code_language(lines: &[String]) -> Option<String> {
     let body = lines.join("\n");
     let trimmed = body.trim_start();
@@ -1255,6 +1950,19 @@ fn stitch_regions(blocks: Vec<PositionedBlock>, region_starts: &[usize]) -> Vec<
                 prev_text.pop(); // the '-'
                 prev_text.push_str(cur_text.trim_start());
                 prev.bbox = merged_bbox;
+                prev.text_item_indices
+                    .extend_from_slice(&block.text_item_indices);
+                continue;
+            }
+            // A hard hyphen (`pyridine-3-` + `carbonitrile`): one token, hyphen kept.
+            if ends_open_hyphen(prev_text) && starts_lower {
+                while prev_text.ends_with(|c: char| c.is_whitespace()) {
+                    prev_text.pop();
+                }
+                prev_text.push_str(cur_text.trim_start());
+                prev.bbox = merged_bbox;
+                prev.text_item_indices
+                    .extend_from_slice(&block.text_item_indices);
                 continue;
             }
             let ends_open = !prev_trim.ends_with(|c: char| {
@@ -1267,6 +1975,8 @@ fn stitch_regions(blocks: Vec<PositionedBlock>, region_starts: &[usize]) -> Vec<
                 prev_text.push(' ');
                 prev_text.push_str(cur_text.trim_start());
                 prev.bbox = merged_bbox;
+                prev.text_item_indices
+                    .extend_from_slice(&block.text_item_indices);
                 continue;
             }
         }
@@ -1286,6 +1996,128 @@ mod tests {
     };
     use super::*;
     use crate::types::TextItem;
+
+    // Hand-built multi-sibling paths exercise cache collisions. The binary
+    // control uses the child indices emitted by the current XY-cut projector;
+    // this fixture does not reproduce projection from a PDF.
+    #[test]
+    fn synthetic_separate_tables_with_common_region_path() {
+        for counts in [[8, 7], [7, 8], [8, 8]] {
+            for binary_paths in [false, true] {
+                separate_tables_with_common_region_path(counts, binary_paths);
+            }
+        }
+    }
+
+    fn separate_tables_with_common_region_path(counts: [usize; 2], binary_paths: bool) {
+        let mut lines = Vec::new();
+        for (table, count, top) in [(0, counts[0], 100.0), (1, counts[1], 400.0)] {
+            for side in 0..2 {
+                for row in 0..count {
+                    let label = format!("Item{table}row{row}");
+                    let number = format!("{}", 100 + table * 10 + row);
+                    let cells = if side == 0 {
+                        vec![(label.as_str(), 50.0)]
+                    } else {
+                        vec![(number.as_str(), 250.0), ("42", 350.0)]
+                    };
+                    let mut l = line_with_spans(&cells, top + row as f32 * 20.0, 10.0);
+                    l.region_path = if binary_paths {
+                        if table == 0 {
+                            vec![0, side as u16]
+                        } else {
+                            vec![1, 1, side as u16]
+                        }
+                    } else {
+                        vec![(table * 3 + side) as u16, 0]
+                    };
+                    lines.push(l);
+                }
+            }
+            if table == 0 {
+                let mut divider = line("Separate section", 50.0, 320.0, 10.0, 10.0);
+                divider.region_path = if binary_paths { vec![1, 0] } else { vec![2] };
+                lines.push(divider);
+            }
+        }
+        let p = page(lines);
+        let blocks = classify_page(&p, &[]);
+        let md = render_blocks(&blocks);
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|b| matches!(b.block, Block::Table { .. }))
+                .count(),
+            2,
+            "{md}"
+        );
+        for (table, count) in counts.into_iter().enumerate() {
+            for row in 0..count {
+                assert_eq!(
+                    md.matches(&format!("Item{table}row{row}")).count(),
+                    1,
+                    "{md}"
+                );
+                assert_eq!(
+                    md.matches(&format!("{}", 100 + table * 10 + row)).count(),
+                    1,
+                    "{md}"
+                );
+            }
+        }
+        assert!(md.contains("Separate section"), "{md}");
+    }
+
+    #[test]
+    fn synthetic_adjacent_direct_tables_keep_cached_runs() {
+        for binary_paths in [false, true] {
+            let mut lines = Vec::new();
+            for table in 0..2 {
+                for side in 0..2 {
+                    for row in 0..4 {
+                        let text = match (side, row) {
+                            (0, 0) => "Area".to_string(),
+                            (1, 0) => "Competence".to_string(),
+                            (0, _) => format!("{row}. Sample label T{table}"),
+                            _ => format!(
+                                "{row}.1 Valuing sustainability {row}.2 Supporting fairness"
+                            ),
+                        };
+                        let mut l = line_with_spans(
+                            &[(&text, if side == 0 { 50.0 } else { 250.0 })],
+                            100.0 + table as f32 * 300.0 + row as f32 * 50.0,
+                            10.0,
+                        );
+                        l.region_path = if binary_paths {
+                            vec![table, side]
+                        } else {
+                            vec![table * 2 + side, 0]
+                        };
+                        lines.push(l);
+                    }
+                }
+            }
+            let blocks = classify_page(&page(lines), &[]);
+            let md = render_blocks(&blocks);
+            assert_eq!(
+                blocks
+                    .iter()
+                    .filter(|b| matches!(b.block, Block::Table { .. }))
+                    .count(),
+                2,
+                "{md}"
+            );
+            for table in 0..2 {
+                for row in 1..4 {
+                    assert_eq!(
+                        md.matches(&format!("{row}. Sample label T{table}")).count(),
+                        1,
+                        "{md}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn blocks_report_the_region_they_were_read_from() {
@@ -1776,6 +2608,38 @@ mod tests {
     }
 
     #[test]
+    fn a_stray_sideways_glyph_leaves_with_its_item() {
+        let mut l = line_with_spans(
+            &[
+                ("L", 50.0),
+                ("Current", 80.0),
+                ("A-001", 150.0),
+                ("Smith", 230.0),
+            ],
+            155.0,
+            10.0,
+        );
+        l.spans[0].rotation = 90.0;
+        l.span_item_indices = vec![4, 5, 6, 7];
+        let upright = without_stray_sideways(&l).unwrap();
+        assert_eq!(upright.text, "Current A-001 Smith");
+        assert_eq!(upright.span_item_indices, vec![5, 6, 7]);
+    }
+
+    #[test]
+    fn a_detached_numeric_footer_keeps_its_items() {
+        let mut body = line("Body text of the page.", 50.0, 100.0, 10.0, 10.0);
+        body.span_item_indices = vec![0];
+        let mut footer = line("12", 300.0, 760.0, 10.0, 10.0);
+        footer.region_path = crate::projection::NUMERIC_FOOTER_PATH.to_vec();
+        footer.span_item_indices = vec![1];
+        let blocks = classify_page(&page(vec![body, footer]), &[]);
+        let last = blocks.last().unwrap();
+        assert!(matches!(&last.block, Block::Paragraph { text, .. } if text == "12"));
+        assert_eq!(last.text_item_indices, vec![1]);
+    }
+
+    #[test]
     fn full_format_strips_header_footer() {
         let pages = vec![
             header_footer_page(1, "Acme Confidential", "Page 1 of 2", "First page body."),
@@ -1897,4 +2761,620 @@ mod tests {
             .expect("second heading line dropped");
         assert!(body < follow, "reading order lost: {md:?}");
     }
+
+    #[test]
+    fn residual_line_keeps_item_indices_aligned_with_spans() {
+        let mut l = line("a b c", 50.0, 50.0, 10.0, 10.0);
+        l.spans = ["a", "b", "c"]
+            .iter()
+            .enumerate()
+            .map(|(k, t)| TextItem {
+                text: t.to_string(),
+                x: 50.0 + 20.0 * k as f32,
+                y: 50.0,
+                width: 10.0,
+                height: 10.0,
+                ..TextItem::default()
+            })
+            .collect();
+        l.span_item_indices = vec![7, 8, 9];
+        let r = residual_line(&l, &[0, 2]).unwrap();
+        assert_eq!(r.text, "a c");
+        assert_eq!(r.span_item_indices, vec![7, 9]);
+    }
+
+    #[test]
+    fn model_table_cells_link_to_the_items_they_cover() {
+        let cell = |t: &str, x: f32| SpanCell {
+            bbox: Some(Rect {
+                x,
+                y: 100.0,
+                width: 50.0,
+                height: 12.0,
+            }),
+            ..SpanCell::new(t)
+        };
+        let mut rows = vec![vec![cell("Date", 50.0), cell("2024-01-15", 120.0)]];
+        // one item centred in each cell, and one just past the second cell (its nearest)
+        link_cells_to_items(
+            &mut rows,
+            &[(4, 140.0, 106.0), (3, 70.0, 106.0), (5, 175.0, 106.0)],
+        );
+        assert_eq!(rows[0][0].text_item_indices, vec![3]);
+        assert_eq!(rows[0][1].text_item_indices, vec![4, 5]);
+    }
+
+    fn tag(mut l: crate::types::ProjectedLine, idx: usize) -> crate::types::ProjectedLine {
+        l.span_item_indices = vec![idx];
+        l
+    }
+
+    #[test]
+    fn blocks_carry_the_items_they_were_read_from() {
+        let p = page(vec![
+            tag(
+                line("Title of the document goes here", 50.0, 50.0, 18.0, 18.0),
+                0,
+            ),
+            tag(
+                line("First sentence of the para-", 50.0, 80.0, 10.0, 10.0),
+                1,
+            ),
+            tag(line("graph continues here.", 50.0, 92.0, 10.0, 10.0), 2),
+            tag(line("Another paragraph.", 50.0, 130.0, 10.0, 10.0), 3),
+        ]);
+        let pages = vec![p];
+        let body = compute_body_size(&pages);
+        let map = build_heading_map(&pages, body);
+        let blocks = classify_page(&pages[0], &map);
+        assert_eq!(blocks.len(), 3);
+        assert!(matches!(blocks[0].block, Block::Heading { .. }));
+        assert_eq!(blocks[0].text_item_indices, vec![0]);
+        assert_eq!(blocks[1].text_item_indices, vec![1, 2]);
+        assert_eq!(blocks[2].text_item_indices, vec![3]);
+    }
+
+    #[test]
+    fn demoted_heading_keeps_its_items() {
+        // A heading-sized first line under the length cap, then a
+        // continuation that tips the run over `HEADING_MAX_TEXT_CHARS`: the
+        // heading demotes to a paragraph that must carry both lines' items.
+        let long_a = "A rather long citation-style opening line that scores as a heading on its own because it stays just under the cap";
+        let long_b = "But the continuation line pushes the combined run far over the limit";
+        assert!(long_a.chars().count() <= HEADING_MAX_TEXT_CHARS);
+        assert!(long_a.chars().count() + 1 + long_b.chars().count() > HEADING_MAX_TEXT_CHARS);
+        let mut lines_v = vec![
+            tag(line(long_a, 50.0, 50.0, 14.0, 14.0), 0),
+            tag(line(long_b, 50.0, 66.0, 14.0, 14.0), 1),
+        ];
+        for i in 0..10 {
+            lines_v.push(tag(
+                line(
+                    "plain body text keeps the size map honest and body-dominant here.",
+                    50.0,
+                    300.0 + i as f32 * 12.0,
+                    10.0,
+                    10.0,
+                ),
+                2 + i,
+            ));
+        }
+        let pages = vec![page(lines_v.clone())];
+        let body = compute_body_size(&pages);
+        let map = build_heading_map(&pages, body);
+        let mut solo = lines_v;
+        solo.remove(1);
+        assert!(matches!(
+            classify_page(&page(solo), &map)[0].block,
+            Block::Heading { .. }
+        ));
+        let blocks = classify_page(&pages[0], &map);
+        assert!(matches!(blocks[0].block, Block::Paragraph { .. }));
+        assert_eq!(blocks[0].text_item_indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn list_continuation_extends_item_indices() {
+        let p = page(vec![
+            tag(line("Intro line.", 50.0, 50.0, 10.0, 10.0), 0),
+            tag(line("• bullet starts here and", 60.0, 80.0, 10.0, 10.0), 1),
+            tag(line("wraps onto a second line", 60.0, 92.0, 10.0, 10.0), 2),
+        ]);
+        let blocks = classify_page(&p, &[]);
+        let item = blocks
+            .iter()
+            .find(|b| matches!(b.block, Block::ListItem { .. }))
+            .expect("expected a list item");
+        assert_eq!(item.text_item_indices, vec![1, 2]);
+    }
+
+    #[test]
+    fn a_line_no_ruled_cell_took_keeps_its_items() {
+        // The note hangs off the grid's left edge, so no cell takes it; it
+        // comes back as a paragraph ahead of the table.
+        let ys = [100.0_f32, 130.0, 160.0, 190.0, 220.0];
+        let mut graphics = Vec::new();
+        for y in ys {
+            graphics.push(stroke(50.0, y, 350.0, y, 0.5));
+        }
+        for x in [50.0_f32, 150.0, 250.0, 350.0] {
+            graphics.push(stroke(x, 100.0, x, 220.0, 0.5));
+        }
+        let rows = [
+            ["Part", "Qty", "Price"],
+            ["Bolt", "2,000", "$1.20"],
+            ["Nut", "3,000", "$0.80"],
+            ["Washer", "1,500", "$0.40"],
+        ];
+        let mut lines = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            let y = ys[r] + 10.0;
+            let mut l =
+                line_with_spans(&[(row[0], 60.0), (row[1], 160.0), (row[2], 260.0)], y, 10.0);
+            l.span_item_indices = (3 * r..3 * r + 3).collect();
+            lines.push(l);
+            if r == 1 {
+                let mut note = line_with_spans(&[("Overhanging", 0.0)], y + 10.0, 10.0);
+                note.span_item_indices = vec![99];
+                lines.push(note);
+            }
+        }
+        let blocks = classify_page(&page_with_graphics(lines, graphics), &[]);
+        assert!(
+            blocks
+                .iter()
+                .any(|b| matches!(b.block, Block::Table { .. })),
+            "no table: {blocks:?}"
+        );
+        let note = blocks
+            .iter()
+            .find(|b| matches!(&b.block, Block::Paragraph { text, .. } if text == "Overhanging"))
+            .unwrap_or_else(|| panic!("left-out line missing: {blocks:?}"));
+        assert_eq!(note.text_item_indices, vec![99]);
+    }
+
+    #[test]
+    fn stitch_regions_hard_hyphen_join_unions_items() {
+        let mut a = tag(line("treated with pyridine-3-", 50.0, 700.0, 10.0, 10.0), 0);
+        a.region_path = vec![0];
+        let mut b = tag(line("carbonitrile in water.", 320.0, 50.0, 10.0, 10.0), 1);
+        b.region_path = vec![1];
+        let blocks = classify_page(&page(vec![a, b]), &[]);
+        assert_eq!(blocks.len(), 1, "expected a single stitched paragraph");
+        let Block::Paragraph { text, .. } = &blocks[0].block else {
+            panic!("expected a paragraph: {blocks:?}");
+        };
+        assert!(text.contains("pyridine-3-carbonitrile"), "{text}");
+        assert_eq!(blocks[0].text_item_indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn stitch_regions_unions_items_across_leaves() {
+        let mut a = tag(
+            line("The sentence continues without", 50.0, 700.0, 10.0, 10.0),
+            0,
+        );
+        a.region_path = vec![0];
+        let mut b = tag(line("ending punctuation here.", 320.0, 50.0, 10.0, 10.0), 1);
+        b.region_path = vec![1];
+        let blocks = classify_page(&page(vec![a, b]), &[]);
+        assert_eq!(blocks.len(), 1, "expected a single stitched paragraph");
+        assert_eq!(blocks[0].text_item_indices, vec![0, 1]);
+    }
+}
+
+/// `line` cut down to the spans in `rest` (text and box rebuilt from them); `None` when empty.
+/// A heuristic table the layout model vetoed that is side-by-side text lists ("Common conditions
+/// treated" | "Treatment techniques"): each of its lines spans both lists, so the vetoed lines read
+/// across the gutter ("Arthritis & Joint Pain Bracing & Custom Splinting ..."). Split the lines at
+/// the gutters (gaps of 8pt or more in the union of the run's spans) and return the region's lines
+/// with the run's text column by column. None when a column is mostly numbers (label / value
+/// panels read row by row) or holds a single line.
+fn vetoed_columns_reordered(
+    lines: &[ProjectedLine],
+    run: &super::tables::TableRun,
+) -> Option<Vec<ProjectedLine>> {
+    let rl = lines.get(run.start..run.end)?;
+    if rl.len() < 2 {
+        return None;
+    }
+    let mut iv: Vec<(f32, f32)> = rl
+        .iter()
+        .flat_map(|l| l.spans.iter())
+        .filter(|sp| !sp.text.trim().is_empty())
+        .map(|sp| (sp.x, sp.x + sp.width))
+        .collect();
+    iv.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cuts: Vec<f32> = Vec::new();
+    let mut reach = f32::NEG_INFINITY;
+    for &(a, b) in &iv {
+        if reach.is_finite() && a - reach >= 8.0 {
+            cuts.push((a + reach) / 2.0);
+        }
+        reach = reach.max(b);
+    }
+    if cuts.is_empty() {
+        return None;
+    }
+    let mut cols: Vec<Vec<ProjectedLine>> = vec![Vec::new(); cuts.len() + 1];
+    for line in rl {
+        let mut parts: Vec<Vec<usize>> = vec![Vec::new(); cuts.len() + 1];
+        for (k, sp) in line.spans.iter().enumerate() {
+            let cx = sp.x + sp.width / 2.0;
+            parts[cuts.partition_point(|&c| c < cx)].push(k);
+        }
+        for (c, part) in parts.into_iter().enumerate() {
+            if let Some(l) = residual_line(line, &part) {
+                cols[c].push(l);
+            }
+        }
+    }
+    let numeric = |t: &str| {
+        let n = t.chars().filter(|c| !c.is_whitespace()).count().max(1);
+        t.chars()
+            .filter(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '%' | '$' | '-' | '€'))
+            .count()
+            * 2
+            >= n
+    };
+    if cols
+        .iter()
+        .any(|c| c.len() < 2 || c.iter().filter(|l| numeric(&l.text)).count() * 2 >= c.len())
+    {
+        return None;
+    }
+    let mut out: Vec<ProjectedLine> = lines[..run.start].to_vec();
+    out.extend(cols.into_iter().flatten());
+    out.extend_from_slice(&lines[run.end..]);
+    Some(out)
+}
+
+fn residual_line(line: &ProjectedLine, keep: &[usize]) -> Option<ProjectedLine> {
+    let rest: Vec<TextItem> = keep.iter().map(|&k| line.spans[k].clone()).collect();
+    if rest.iter().all(|sp| sp.text.trim().is_empty()) {
+        return None;
+    }
+    let mut l = line.clone();
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for sp in &rest {
+        x0 = x0.min(sp.x);
+        y0 = y0.min(sp.y);
+        x1 = x1.max(sp.x + sp.width);
+        y1 = y1.max(sp.y + sp.height);
+    }
+    l.text = rest
+        .iter()
+        .map(|sp| sp.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    l.bbox = Rect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    };
+    l.indent_x = x0;
+    l.spans = rest;
+    // `span_item_indices` stays aligned with `spans`
+    l.span_item_indices = if line.span_item_indices.len() == line.spans.len() {
+        keep.iter().map(|&k| line.span_item_indices[k]).collect()
+    } else {
+        Vec::new()
+    };
+    Some(l)
+}
+
+/// Give each cell of a model table the text items it was read from: each covered span's item
+/// (`(item, centre x, centre y)`, page space like the cells' boxes) goes to the cell holding its
+/// centre, else the nearest cell, so every item the table covers links to one cell.
+fn link_cells_to_items(rows: &mut [Vec<SpanCell>], covered: &[(usize, f32, f32)]) {
+    let dist = |b: &Rect, x: f32, y: f32| {
+        let dx = (b.x - x).max(x - (b.x + b.width)).max(0.0);
+        let dy = (b.y - y).max(y - (b.y + b.height)).max(0.0);
+        dx * dx + dy * dy
+    };
+    let mut cells: Vec<&mut SpanCell> = rows.iter_mut().flatten().collect();
+    // reading order within a cell: top to bottom, then left to right
+    let mut covered = covered.to_vec();
+    covered.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.1.total_cmp(&b.1)));
+    for (item, x, y) in covered {
+        let best = cells
+            .iter()
+            .enumerate()
+            .filter_map(|(k, c)| c.bbox.as_ref().map(|b| (k, dist(b, x, y))))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((k, _)) = best
+            && !cells[k].text_item_indices.contains(&item)
+        {
+            cells[k].text_item_indices.push(item);
+        }
+    }
+}
+
+/// Characters that identify text when matching a model table's cells back to its lines:
+/// letters, digits and any non-ASCII glyph (combining marks), never ASCII punctuation - units
+/// drop leader dots and the like, which would leave a covered line looking uncovered.
+fn text_char(ch: char) -> bool {
+    ch.is_alphanumeric() || (!ch.is_ascii() && !ch.is_whitespace() && ch != '\u{00AD}')
+}
+
+/// Which heuristic table detectors run on a page: all of them, or (`Smart`, on pages the learned
+/// table model ran on) only tables whose cells don't read as prose columns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeuristicTables {
+    On,
+    Smart,
+}
+
+/// A heuristic table whose cells read as multi-column prose: mostly non-numeric cells whose
+/// text runs on down each column (a cell that doesn't end a sentence over one that
+/// starts lowercase). The same test as `table_model::Grid::is_prose`; the borderless
+/// detector's false tables on multi-column reports look like this, real tables don't.
+pub(super) fn table_block_is_prose(block: &Block) -> bool {
+    let grid: Vec<Vec<&str>> = match block {
+        Block::Table { header, rows } => header
+            .iter()
+            .chain(rows.iter())
+            .map(|r| r.iter().map(|c| c.text.as_str()).collect())
+            .collect(),
+        Block::MergedTable { rows, .. } => rows
+            .iter()
+            .map(|r| r.iter().map(|c| c.text.as_str()).collect())
+            .collect(),
+        _ => return false,
+    };
+    let words = |t: &str| t.split_whitespace().count();
+    let cells: Vec<&str> = grid
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|t| !t.trim().is_empty())
+        .collect();
+    if cells.len() < 6 {
+        return false;
+    }
+    let mut wc: Vec<usize> = cells.iter().map(|t| words(t)).collect();
+    wc.sort_unstable();
+    let median_words = wc[wc.len() / 2];
+    if median_words < 2 {
+        return false;
+    }
+    let numeric = cells
+        .iter()
+        .filter(|t| words(t) <= 3 && t.chars().any(|ch| ch.is_ascii_digit()))
+        .count();
+    if numeric * 10 >= cells.len() * 3 {
+        return false;
+    }
+    let n_cols = grid.iter().map(|r| r.len()).max().unwrap_or(0);
+    let (mut pairs, mut flow) = (0usize, 0usize);
+    for q in 0..n_cols {
+        let col: Vec<(usize, &str)> = grid
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| r.get(q).filter(|t| !t.trim().is_empty()).map(|t| (i, *t)))
+            .collect();
+        for w in col.windows(2) {
+            if w[1].0 > w[0].0 + 2 {
+                continue;
+            }
+            pairs += 1;
+            let open = !w[0].1.trim_end().ends_with(['.', '!', '?', ':', ';']);
+            let lower = w[1]
+                .1
+                .trim_start()
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_lowercase());
+            flow += (open && lower) as usize;
+        }
+    }
+    // long cells (4+ words) need 40% of adjacent pairs to flow; short line fragments (narrow
+    // prose columns split one line per row, 2-3 words a cell) need 60%
+    pairs >= 3
+        && (if median_words >= 4 {
+            flow * 10 >= pairs * 4
+        } else {
+            flow * 10 >= pairs * 6
+        })
+}
+
+/// Which heuristic table detectors run on `page` (see the per-region detection above). Only
+/// pages the learned table model ran on (non-empty `model_classes`) are affected.
+fn heuristic_tables_mode(page: &ParsedPage) -> HeuristicTables {
+    if page.model_classes.is_empty() {
+        return HeuristicTables::On;
+    }
+    // `Smart` keeps the borderless heuristic's real tables that TableNet misses (scores better on
+    // table benchmarks than running no heuristic detectors)
+    HeuristicTables::Smart
+}
+
+/// Mean P(Table) of the layout model over the units centred in `boxes` (page space), weighted
+/// by their characters. None without a layout model or when no unit lies inside.
+fn model_table_prob(page: &ParsedPage, boxes: &[Rect]) -> Option<f32> {
+    if page.model_classes.is_empty() {
+        return None;
+    }
+    let (mut w, mut p) = (0f32, 0f32);
+    for u in &page.model_classes {
+        let (cx, cy) = (
+            u.bbox.x + u.bbox.width / 2.0,
+            u.bbox.y + u.bbox.height / 2.0,
+        );
+        if boxes.iter().any(|b| {
+            b.x - 1.0 <= cx
+                && cx <= b.x + b.width + 1.0
+                && b.y - 1.0 <= cy
+                && cy <= b.y + b.height + 1.0
+        }) {
+            let k = u.chars.max(1) as f32;
+            w += k;
+            p += k * u.probs[6];
+        }
+    }
+    (w > 0.0).then(|| p / w)
+}
+
+/// A heuristic table the layout model reads as not a table: its mean P(Table) over the table's
+/// own lines (`lines`) is under 0.3. Heuristic tables only see lines no model table claimed, so
+/// these are aligned prose, stat panels, timelines and the like read as grids; their lines fall
+/// through to paragraphs. A higher threshold (0.5) scored the same; limiting the check to short
+/// (<= 3-row) tables kept half the gain, since some false tables are large.
+fn model_vetoes_table(page: &ParsedPage, lines: &[ProjectedLine]) -> bool {
+    model_table_prob(page, &line_page_boxes(page, lines)).is_some_and(|p| p < 0.3)
+}
+
+/// The joint layout model's view of a line: (P(heading or title), P(title), promote threshold,
+/// demote threshold) - probabilities averaged over the units centred in the line, weighted by
+/// their characters. None without a layout model.
+fn model_heading(page: &ParsedPage, line: &ProjectedLine) -> Option<(f32, f32, f32, f32)> {
+    if page.model_classes.is_empty() {
+        return None;
+    }
+    let (promote, demote) = (0.6, 0.15);
+    let b = &line.bbox;
+    let (x0, y0, x1, y1) = (
+        b.x - 1.0,
+        b.y - 1.0,
+        b.x + b.width + 1.0,
+        b.y + b.height + 1.0,
+    );
+    let (mut w, mut ph, mut pt) = (0f32, 0f32, 0f32);
+    for u in &page.model_classes {
+        let (cx, cy) = (
+            u.bbox.x + u.bbox.width / 2.0,
+            u.bbox.y + u.bbox.height / 2.0,
+        );
+        if x0 <= cx && cx <= x1 && y0 <= cy && cy <= y1 {
+            let k = u.chars.max(1) as f32;
+            w += k;
+            ph += k * (u.probs[1] + u.probs[2]);
+            pt += k * u.probs[2];
+        }
+    }
+    (w > 0.0).then(|| (ph / w, pt / w, promote, demote))
+}
+
+/// A projected (upright-frame) box mapped back to page space through the page's
+/// `projected_item_frames`: the union of the original boxes of the items whose projected
+/// centres fall inside it. None when no item does.
+pub(crate) fn frame_page_box(b: &Rect, frames: &[(Rect, Rect)]) -> Option<Rect> {
+    let mut out: Option<Rect> = None;
+    for (proj, orig) in frames {
+        let (cx, cy) = (proj.x + proj.width / 2.0, proj.y + proj.height / 2.0);
+        if b.x - 1.0 <= cx
+            && cx <= b.x + b.width + 1.0
+            && b.y - 1.0 <= cy
+            && cy <= b.y + b.height + 1.0
+        {
+            Rect::extend(&mut out, orig);
+        }
+    }
+    out
+}
+
+/// Each projected line's box in the page space the layout model ran in: [`page_boxes`], or on a page
+/// whose text projection turned upright (rotated content) the original boxes of its items, since no
+/// vertical shift maps the upright frame back to the page.
+pub(crate) fn line_page_boxes(page: &ParsedPage, lines: &[ProjectedLine]) -> Vec<Rect> {
+    let mut b = page_boxes(page, lines);
+    if !page.projected_item_frames.is_empty() {
+        for (pb, line) in b.iter_mut().zip(lines) {
+            if let Some(r) = frame_page_box(&line.bbox, &page.projected_item_frames) {
+                *pb = r;
+            }
+        }
+    }
+    b
+}
+
+/// Each projected line's box in page coordinates. The projection can move text in y (a rotated
+/// margin stamp - Federal Register pages - pushes every later group ~a page down), while the
+/// model's tables are in page space; x, width and text are kept, so each span is matched to its
+/// original text item and the line is shifted back by its most common offset (a span that
+/// matches several items, e.g. the same "2022 ...." row in three tables, takes the offset most
+/// common on the page).
+pub(super) fn page_boxes(page: &ParsedPage, lines: &[ProjectedLine]) -> Vec<Rect> {
+    use std::collections::HashMap;
+    let key = |t: &str, x: f32, w: f32| {
+        (
+            t.to_string(),
+            (x * 4.0).round() as i64,
+            (w * 4.0).round() as i64,
+        )
+    };
+    let mut orig: HashMap<(String, i64, i64), Vec<f32>> = HashMap::new();
+    for it in &page.text_items {
+        orig.entry(key(&it.text, it.x, it.width))
+            .or_default()
+            .push(it.y);
+    }
+    let cands: Vec<Vec<i64>> = lines
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .flat_map(|sp| {
+                    orig.get(&key(&sp.text, sp.x, sp.width))
+                        .into_iter()
+                        .flatten()
+                        .map(move |y| ((sp.y - y) * 2.0).round() as i64)
+                })
+                .collect()
+        })
+        .collect();
+    let mut hist: HashMap<i64, usize> = HashMap::new();
+    for c in &cands {
+        let mut u = c.clone();
+        u.sort_unstable();
+        u.dedup();
+        for d in u {
+            *hist.entry(d).or_default() += 1;
+        }
+    }
+    lines
+        .iter()
+        .zip(&cands)
+        .map(|(l, c)| {
+            let dy = c
+                .iter()
+                .max_by_key(|d| (hist.get(d).copied().unwrap_or(0), -(d.abs())))
+                .map_or(0.0, |&d| d as f32 / 2.0);
+            Rect {
+                x: l.bbox.x,
+                y: l.bbox.y - dy,
+                width: l.bbox.width,
+                height: l.bbox.height,
+            }
+        })
+        .collect()
+}
+
+/// `text` without its leader runs: three or more of the same dot / underscore / ellipsis glyph.
+fn strip_leader_runs(text: &str) -> String {
+    let is_leader = |c: char| {
+        matches!(
+            c,
+            '.' | '\u{00B7}' | '\u{2026}' | '\u{2022}' | '_' | '\u{2219}'
+        )
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let mut j = i;
+        while j < chars.len() && is_leader(c) && (chars[j] == c || chars[j] == ' ') {
+            j += 1;
+        }
+        if is_leader(c) && chars[i..j].iter().filter(|&&x| x == c).count() >= 3 {
+            i = j;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
 }

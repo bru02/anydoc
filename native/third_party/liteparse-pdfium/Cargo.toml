@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "liteparse-pdfium"
-version = "1.13.0"
+version = "1.19.0"
 build = false
 autolib = false
 autobins = false
@@ -30,8 +30,11 @@ name = "liteparse_pdfium"
 path = "src/lib.rs"
 
 [dependencies.pdfium-sys]
-version = "1.13.0"
+version = "1.19.0"
 package = "liteparse-pdfium-sys"
 
 [dev-dependencies.blake3]
+version = "1"
+
+[dev-dependencies.flate2]
 version = "1"

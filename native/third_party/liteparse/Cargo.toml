@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "liteparse"
-version = "2.17.0"
+version = "2.26.0"
 build = false
 autolib = false
 autobins = false
@@ -28,11 +28,8 @@ resolver = "2"
 [features]
 default = [
     "tesseract",
-    "http-ocr",
+    "ocria-nano",
 ]
-# OCR through a remote server. Off for embedders with their own engine, such as
-# mobile apps using the platform OCR, so they don't link an HTTP and TLS stack.
-http-ocr = ["dep:reqwest"]
 oar-ocr = ["dep:oar-ocr"]
 oar-ocr-auto-download = [
     "oar-ocr",
@@ -62,10 +59,31 @@ oar-ocr-webgpu = [
     "oar-ocr",
     "oar-ocr/webgpu",
 ]
-tesseract = [
-    "dep:tesseract-rs",
-    "dep:reqwest",
+ocr-serve = [
+    "ocria-nano",
+    "dep:axum",
+    "tokio/net",
+    "tokio/signal",
 ]
+ocria-nano = [
+    "dep:ort",
+    "dep:unicode-bidi",
+    "dep:sha2",
+    "dep:tar",
+    "dep:zip",
+]
+ocria-nano-wasm = [
+    "dep:tract-onnx",
+    "dep:getrandom",
+    "dep:unicode-bidi",
+    "dep:sha2",
+]
+ocria-tract = [
+    "ocria-nano",
+    "dep:tract-onnx",
+]
+projection-dump = []
+tesseract = ["dep:tesseract-rs"]
 
 [lib]
 name = "liteparse"
@@ -74,6 +92,18 @@ path = "src/lib.rs"
 [[bin]]
 name = "lit"
 path = "src/main.rs"
+
+[[example]]
+name = "dump_regions"
+path = "examples/dump_regions.rs"
+
+[[example]]
+name = "ocria_profile"
+path = "examples/ocria_profile.rs"
+
+[[test]]
+name = "batch_cli"
+path = "tests/batch_cli.rs"
 
 [[test]]
 name = "block_word_boxes"
@@ -84,6 +114,18 @@ name = "clipped_text"
 path = "tests/clipped_text.rs"
 
 [[test]]
+name = "description_boundary_controls"
+path = "tests/description_boundary_controls.rs"
+
+[[test]]
+name = "dropped_space_objects"
+path = "tests/dropped_space_objects.rs"
+
+[[test]]
+name = "form_images"
+path = "tests/form_images.rs"
+
+[[test]]
 name = "integration_test"
 path = "tests/integration_test.rs"
 
@@ -92,12 +134,84 @@ name = "line_end_hyphen"
 path = "tests/line_end_hyphen.rs"
 
 [[test]]
+name = "merged_rows"
+path = "tests/merged_rows.rs"
+
+[[test]]
+name = "non_bmp_text"
+path = "tests/non_bmp_text.rs"
+
+[[test]]
+name = "numeric_headings_prose"
+path = "tests/numeric_headings_prose.rs"
+
+[[test]]
+name = "ocr_page_images"
+path = "tests/ocr_page_images.rs"
+
+[[test]]
+name = "ocria_sideways"
+path = "tests/ocria_sideways.rs"
+
+[[test]]
+name = "page_stream_memory"
+path = "tests/page_stream_memory.rs"
+
+[[test]]
+name = "punctuation"
+path = "tests/punctuation.rs"
+
+[[test]]
+name = "r2l_viewer_direction"
+path = "tests/r2l_viewer_direction.rs"
+
+[[test]]
+name = "rtl_actual_text_order"
+path = "tests/rtl_actual_text_order.rs"
+
+[[test]]
+name = "rtl_ligature_order"
+path = "tests/rtl_ligature_order.rs"
+
+[[test]]
+name = "ruled_colspan"
+path = "tests/ruled_colspan.rs"
+
+[[test]]
+name = "scaled_text_spacing"
+path = "tests/scaled_text_spacing.rs"
+
+[[test]]
+name = "stacked_lines"
+path = "tests/stacked_lines.rs"
+
+[[test]]
 name = "stages_compose"
 path = "tests/stages_compose.rs"
 
 [[test]]
+name = "structure_tree"
+path = "tests/structure_tree.rs"
+
+[[test]]
 name = "table_bounds"
 path = "tests/table_bounds.rs"
+
+[[test]]
+name = "table_units_stx_minus"
+path = "tests/table_units_stx_minus.rs"
+
+[[test]]
+name = "tex_math_glyph_resolver"
+path = "tests/tex_math_glyph_resolver.rs"
+
+[[test]]
+name = "unmapped_cid_glyphs"
+path = "tests/unmapped_cid_glyphs.rs"
+
+[[test]]
+name = "wrapped_outline_heading"
+path = "tests/wrapped_outline_heading.rs"
 
 [dependencies.base64]
 version = "0.22"
@@ -116,18 +230,14 @@ features = ["reader"]
 [dependencies.flate2]
 version = "1.1.9"
 
-# Decode the image formats documents and scans arrive in, and encode PNG/JPEG.
-# default-formats would also link an AV1 encoder, OpenEXR, HDR and others.
 [dependencies.image]
 version = "0.25"
-features = [
-    "png",
-    "jpeg",
-    "gif",
-    "webp",
-    "bmp",
-    "tiff",
-]
+features = ["default-formats"]
+default-features = false
+
+[dependencies.matrixmultiply]
+version = "0.3"
+features = ["std"]
 default-features = false
 
 [dependencies.memchr]
@@ -137,16 +247,15 @@ version = "2"
 version = "5.3.0"
 
 [dependencies.pdfium]
-version = "1.13.0"
+version = "1.19.0"
 package = "liteparse-pdfium"
 
 [dependencies.pdfium-sys]
-version = "1.13.0"
+version = "1.19.0"
 package = "liteparse-pdfium-sys"
 
 [dependencies.reqwest]
 version = "0.13.3"
-optional = true
 features = [
     "json",
     "form",
@@ -156,7 +265,7 @@ features = [
 default-features = false
 
 [dependencies.resvg]
-version = "0.44"
+version = "0.50"
 
 [dependencies.serde]
 version = "1.0.228"
@@ -165,11 +274,15 @@ features = ["derive"]
 [dependencies.serde_json]
 version = "1.0.149"
 
+[dependencies.sha2]
+version = "0.10.9"
+optional = true
+
 [dependencies.tempfile]
 version = "3.27.0"
 
 [dependencies.tesseract-rs]
-version = "0.2"
+version = "0.5.1"
 features = ["build-tesseract"]
 optional = true
 
@@ -186,11 +299,22 @@ features = [
     "io-util",
 ]
 
+[dependencies.tract-onnx]
+version = "0.23"
+optional = true
+
+[dependencies.unicode-bidi]
+version = "0.3.18"
+optional = true
+
+[dependencies.unicode-normalization]
+version = "0.1.25"
+
 [dependencies.url]
 version = "2"
 
 [dependencies.usvg]
-version = "0.44"
+version = "0.50"
 
 [dependencies.web-time]
 version = "1.1.0"
@@ -204,6 +328,17 @@ version = "1"
 [dev-dependencies.serial_test]
 version = "3"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.axum]
+version = "0.8"
+features = [
+    "http1",
+    "tokio",
+    "multipart",
+    "json",
+]
+optional = true
+default-features = false
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.lopdf]
 version = "0.42"
 default-features = false
@@ -212,8 +347,23 @@ default-features = false
 version = "0.8"
 optional = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.ort]
+version = "=2.0.0-rc.15"
+features = [
+    "std",
+    "load-dynamic",
+    "api-24",
+]
+optional = true
+default-features = false
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.rmp]
 version = "0.8"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.tar]
+version = "0.4.46"
+optional = true
+default-features = false
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.tokio]
 version = "1.52.3"
@@ -223,7 +373,18 @@ features = [
     "process",
 ]
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.zip]
+version = "9.8.1"
+features = ["deflate"]
+optional = true
+default-features = false
+
 [target.'cfg(target_arch = "wasm32")'.dependencies.futures-util]
 version = "0.3"
 features = ["std"]
 default-features = false
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.getrandom]
+version = "0.4"
+features = ["wasm_js"]
+optional = true

@@ -110,6 +110,11 @@ pub struct TextItem {
     /// represented by a real space glyph in the PDF content stream.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trailing_space_generated: bool,
+    /// A space (a glyph, or one PDFium synthesized from the glyph gap) followed
+    /// the last glyph of this left-to-right item. Projection keeps it when it
+    /// rejoins the item with an abutting neighbour.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub followed_by_space: bool,
     /// OCR confidence score (0.0–1.0). None for native PDF text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f32>,
@@ -122,6 +127,32 @@ pub struct TextItem {
     /// markdown emitter to wrap the text in `~~…~~`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strike: bool,
+    /// Whether a thin horizontal stroke/rect runs just under this item's
+    /// baseline and spans its text (an underline). Populated in `extract.rs`;
+    /// the markdown emitter wraps the text in `<u>…</u>`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub underline: bool,
+    /// Raised (superscript) or lowered (subscript) small text relative to its
+    /// line, e.g. a footnote marker. Set in projection; the markdown emitter
+    /// wraps it in `<sup>…</sup>` / `<sub>…</sub>`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sup: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sub: bool,
+    /// The pieces an item was merged from, when their emphasis differs (bold / italic / struck /
+    /// monospace / underline / script): the markdown renderer styles each piece, while lines,
+    /// tables and blocks see the one merged item. Empty otherwise. Internal.
+    #[serde(skip)]
+    pub style_pieces: Vec<TextItem>,
+    /// A super/subscript run split from its line at a size step: its own glyph box `(y, height)`.
+    /// `y` / `height` then hold the host text's band, so lines and tables group the run with its
+    /// host as before the split; script detection reads this box. Internal.
+    #[serde(skip)]
+    pub script_geom: Option<(f32, f32)>,
+    /// Whether this item is LaTeX rebuilt from TeX math fonts (`$…$`).
+    /// Populated in `extract.rs`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub math: bool,
     /// Per-word sub-boxes within this item, split on the inter-word spaces seen
     /// during segment building. A segment groups several words together (it only
     /// breaks at line/column boundaries), so this exposes the finer word-level
@@ -132,6 +163,9 @@ pub struct TextItem {
     /// and must survive a stage boundary (see `stages`), so it serializes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words: Vec<WordBox>,
+    /// Read by ocria-nano's faint-token pass (see `OcrResult::faint`); internal only.
+    #[serde(skip)]
+    pub ocr_faint: bool,
 }
 
 /// The `TextItem` fields governed by `extract_text_metadata`, pre-gated by
@@ -203,6 +237,8 @@ pub struct WordBox {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
 }
 
 /// Serialization is lossless: every field the later stages read (graphics,
@@ -211,9 +247,19 @@ pub struct WordBox {
 /// put a process or activity boundary between any two stages. The public JSON
 /// output does not use this shape (see `output/json.rs`).
 #[doc(hidden)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Page {
     pub page_number: usize,
+    /// Tilt (degrees) the OCR merge removed from this page's OCR items: on a skewed scan the
+    /// items are rotated upright about the page centre so lines group into rows correctly,
+    /// and their output boxes are rotated back after layout (see `ParsedPage::ocr_deskew`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_deskew: Option<f32>,
+    /// CW quarter-turns (0..=3) automatically applied to bring a wholly-rotated
+    /// page upright for extraction/layout. `stages::rotate_back_ocr_deskew`
+    /// inverse-rotates output boxes back onto the original page frame.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub auto_upright_turns: u8,
     /// The document's `/PageLabels` entry for this page ("iv", "A-1"), when
     /// the PDF defines one. This is what a reader displays for the page and
     /// is not always its position in the document; `None` means the PDF has
@@ -226,6 +272,7 @@ pub struct Page {
     /// coords (visible content extent). `None` for empty pages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_bounds: Option<Rect>,
+    #[serde(with = "styled_items")]
     pub text_items: Vec<TextItem>,
     /// Vector graphics on the page, distilled from PDFium path objects.
     /// Not part of the public JSON/text outputs — consumed by the markdown
@@ -396,7 +443,6 @@ pub struct ScreenshotRect {
 /// One entry in the document outline (bookmarks). Coordinates are in PDF
 /// user space (origin bottom-left) — convert to viewport with
 /// `page_height - y` once you know the page.
-#[doc(hidden)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutlineTarget {
     /// Hierarchy depth, 1-based.
@@ -445,13 +491,14 @@ pub struct ParsedPage {
     pub text: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub markdown: String,
+    #[serde(with = "styled_items")]
     pub text_items: Vec<TextItem>,
     /// Per-line structural metadata used by the markdown emitter. Not part of
     /// the public JSON/text outputs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projected_lines: Vec<ProjectedLine>,
-    /// Root of the XY-cut region tree for this page. Leaves correspond to the
-    /// `region_path` on each `ProjectedLine`. Internal-only.
+    /// Body XY-cut region tree. Isolated numeric footer lines are detached
+    /// from this tree; other lines use its leaves as their `region_path`. Internal-only.
     #[serde(default)]
     pub regions: Region,
     /// Vector graphics on the page (decomposed paths) used by the markdown
@@ -478,6 +525,18 @@ pub struct ParsedPage {
     /// text, which is the overwhelming majority.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projected_item_frames: Vec<(Rect, Rect)>,
+    /// Tables decoded by the learned table model (`table_model`) when it is enabled; the
+    /// markdown classifier emits them and drops the lines they cover. Not serialized.
+    #[serde(skip)]
+    pub model_tables: Vec<crate::table_model::ModelTable>,
+    /// Block class per unit from a joint layout model (`table_model`), for markdown heading
+    /// decisions; empty without one.
+    #[serde(skip)]
+    pub model_classes: Vec<crate::table_model::UnitClass>,
+    /// Layout blocks from the table model's block head; they replace the heuristic text
+    /// blocks in `blocks`. Empty otherwise.
+    #[serde(skip)]
+    pub model_blocks: Vec<crate::table_model::ModelBlock>,
     /// Structure-tree nodes for this page (tagged PDFs only). Pre-flattened in
     /// pre-order. Consumed by the markdown classifier for highest-priority
     /// heading / figure / table detection.
@@ -511,6 +570,22 @@ pub struct ParsedPage {
     /// without the font metadata the classifier needs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Vec<crate::layout::LayoutBlock>>,
+    /// Tilt (degrees) the OCR merge removed from this page's OCR items
+    /// (`Page::ocr_deskew`), carried through projection. While set, the OCR item,
+    /// word, block and table-cell boxes are still in the upright frame;
+    /// [`stages::rotate_back_ocr_deskew`](crate::stages::rotate_back_ocr_deskew)
+    /// moves them back onto the image and clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_deskew: Option<f32>,
+    /// CW quarter-turns (0..=3) automatically applied to bring a wholly-rotated
+    /// page upright for extraction/layout; `stages::rotate_back_ocr_deskew`
+    /// inverse-rotates output block boxes back onto the original page frame.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub auto_upright_turns: u8,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
 }
 
 /// One embedded raster image on a page. `id` is a stable, page-scoped slug
@@ -689,6 +764,53 @@ impl GraphicPrimitive {
     }
 }
 
+mod styled_items {
+    use super::TextItem;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Span {
+        #[serde(flatten)]
+        item: TextItem,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        style_pieces: Vec<Span>,
+    }
+
+    impl From<TextItem> for Span {
+        fn from(mut item: TextItem) -> Self {
+            let style_pieces = std::mem::take(&mut item.style_pieces)
+                .into_iter()
+                .map(Span::from)
+                .collect();
+            Self { item, style_pieces }
+        }
+    }
+
+    impl From<Span> for TextItem {
+        fn from(span: Span) -> Self {
+            let mut item = span.item;
+            item.style_pieces = span.style_pieces.into_iter().map(TextItem::from).collect();
+            item
+        }
+    }
+
+    pub fn serialize<S: Serializer>(spans: &[TextItem], serializer: S) -> Result<S::Ok, S::Error> {
+        spans
+            .iter()
+            .cloned()
+            .map(Span::from)
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<TextItem>, D::Error> {
+        Vec::<Span>::deserialize(deserializer)
+            .map(|spans| spans.into_iter().map(TextItem::from).collect())
+    }
+}
+
 /// Per-line structural metadata derived during grid projection. Used by the
 /// markdown emitter; not surfaced in JSON/text output.
 #[doc(hidden)]
@@ -717,7 +839,13 @@ pub struct ProjectedLine {
     pub all_italic: bool,
     pub all_mono: bool,
     pub all_strike: bool,
+    #[serde(with = "styled_items")]
     pub spans: Vec<TextItem>,
+    /// Index of each span's source item in the page's `text_items`, aligned
+    /// with `spans`. Anything that reorders or extends `spans` must do the
+    /// same here.
+    #[serde(default)]
+    pub span_item_indices: Vec<usize>,
     /// True when the line's base direction is right-to-left (strong RTL
     /// characters outnumber strong LTR ones). `spans` is always in x-ascending
     /// order; consumers that rebuild the line's *text* must walk it in reverse
@@ -851,8 +979,61 @@ mod tests {
     }
 
     #[test]
+    fn projected_spans_keep_style_pieces_across_stage_serialization() {
+        let plain = sample_item();
+        let mut bold = sample_item();
+        bold.text = "bold".into();
+        bold.font_weight = Some(700);
+        bold.style_pieces = vec![sample_item()];
+        let mut mixed = sample_item();
+        mixed.text = "hibold".into();
+        mixed.style_pieces = vec![plain, bold];
+        let line = ProjectedLine {
+            text: "hibold".into(),
+            bbox: Rect::default(),
+            anchor: Anchor::Left,
+            indent_x: 0.0,
+            dominant_font_size: 12.0,
+            font_size_is_estimated: false,
+            heading_font_size: None,
+            dominant_font_name: None,
+            all_bold: false,
+            all_italic: false,
+            all_mono: false,
+            all_strike: false,
+            spans: vec![mixed.clone()],
+            span_item_indices: vec![0],
+            rtl: false,
+            region_path: vec![],
+            mcid: None,
+            in_figure: false,
+        };
+        assert!(
+            serde_json::to_value(&mixed)
+                .unwrap()
+                .get("style_pieces")
+                .is_none()
+        );
+        let json = serde_json::to_value(&line).unwrap();
+        let mut legacy = json.clone();
+        legacy["spans"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("style_pieces");
+        let restored_legacy: ProjectedLine = serde_json::from_value(legacy).unwrap();
+        assert!(restored_legacy.spans[0].style_pieces.is_empty());
+        let restored: ProjectedLine = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.spans[0].style_pieces.len(), 2);
+        assert_eq!(restored.spans[0].style_pieces[1].text, "bold");
+        assert_eq!(restored.spans[0].style_pieces[1].font_weight, Some(700));
+        assert_eq!(restored.spans[0].style_pieces[1].style_pieces[0].text, "hi");
+    }
+
+    #[test]
     fn page_serializes() {
         let p = Page {
+            ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 100.0,

@@ -1,6 +1,8 @@
 use crate::types::{Anchor, ProjectedLine};
 
-use super::inline::{SpanStyle, line_all_bold, line_uniform_style, render_line_inline};
+use super::inline::{
+    SpanStyle, line_all_bold, line_starts_bold, line_uniform_style, render_line_inline,
+};
 
 /// Multiplier on line height used as the paragraph-break threshold.
 const PARAGRAPH_GAP_MULTIPLIER: f32 = 1.5;
@@ -19,6 +21,36 @@ const FONT_SIZE_PARAGRAPH_TOLERANCE_REAL: f32 = 0.5;
 
 /// Pick the right size-equality tolerance depending on whether either
 /// side has an estimated (jitter-prone) font size.
+/// Largest font-size ratio a mid-sentence line break may span within one paragraph.
+const MID_SENTENCE_SIZE_RATIO: f32 = 1.35;
+
+/// The previous line breaks mid-sentence (no terminal punctuation) and the next starts lowercase.
+fn runs_on(prev: &ProjectedLine, cur: &ProjectedLine) -> bool {
+    let ends_open = !prev.text.trim_end().ends_with(|c: char| {
+        matches!(
+            c,
+            '.' | '!'
+                | '?'
+                | ':'
+                | ';'
+                | '\u{201d}'
+                | '"'
+                | ')'
+                | ']'
+                | '\u{3002}'
+                | '\u{300f}'
+                | '\u{300d}'
+        )
+    });
+    let starts_lower = cur
+        .text
+        .trim_start()
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_lowercase());
+    ends_open && starts_lower
+}
+
 fn font_size_paragraph_tolerance(prev: &ProjectedLine, cur: &ProjectedLine) -> f32 {
     if prev.font_size_is_estimated || cur.font_size_is_estimated {
         FONT_SIZE_PARAGRAPH_TOLERANCE
@@ -66,6 +98,36 @@ pub(super) fn collapse_whitespace(s: &str) -> String {
 pub(super) fn ends_hyphenated(text: &str) -> bool {
     let t = text.trim_end();
     t.ends_with('-') && t.chars().rev().nth(1).is_some_and(|c| c.is_alphabetic())
+}
+
+/// True when `text` ends with a hyphen attached to a letter or digit (`architec-`,
+/// `pyridine-3-`, `Billion-`): the token continues on the next line. A detached ` -`
+/// (a dash, a list marker) does not.
+pub(super) fn ends_open_hyphen(text: &str) -> bool {
+    let t = text.trim_end();
+    t.ends_with('-') && t.chars().rev().nth(1).is_some_and(|c| c.is_alphanumeric())
+}
+
+/// A token broken over a line end (`…pyridine-3-` / `carbonitrile 4a …`): `prev` ends in an
+/// attached hyphen and `cur` starts lowercase, in the same region, no more than two line
+/// heights below. The token joins whatever the indent or gap says about paragraphs, since
+/// a break there would split one word or identifier into two.
+pub(super) fn continues_hyphen_wrap(prev: &ProjectedLine, cur: &ProjectedLine) -> bool {
+    if !ends_open_hyphen(&prev.text) || prev.region_path != cur.region_path {
+        return false;
+    }
+    if !cur
+        .text
+        .trim_start()
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_lowercase())
+    {
+        return false;
+    }
+    let gap = cur.bbox.y - (prev.bbox.y + prev.bbox.height);
+    let line_height = prev.bbox.height.max(cur.bbox.height).max(1.0);
+    (-0.5 * line_height..=2.0 * line_height).contains(&gap)
 }
 
 /// True when `text` ends a sentence: its last non-space character (ignoring a
@@ -119,6 +181,13 @@ pub(super) fn dehyphenate_join(prev: &mut String, check: &str, to_append: &str) 
             prev.pop();
         }
         prev.pop(); // the soft hyphen
+        prev.push_str(to_append.trim_start());
+    } else if ends_open_hyphen(prev) {
+        // a hard hyphen at the break (`pyridine-3-` + `carbonitrile`, `well-` + `Known`): one
+        // token, hyphen kept, no space
+        while prev.ends_with(|c: char| c.is_whitespace()) {
+            prev.pop();
+        }
         prev.push_str(to_append.trim_start());
     } else {
         prev.push(' ');
@@ -184,10 +253,21 @@ fn paragraph_flow(prev: &ProjectedLine, cur: &ProjectedLine, allow_hanging_inden
     if centered_mismatch {
         return false;
     }
-    if (prev.dominant_font_size - cur.dominant_font_size).abs()
-        > font_size_paragraph_tolerance(prev, cur)
-    {
-        return false;
+    // A sentence that clearly runs on (no terminal punctuation, next line lowercase) within one region tolerates a
+    // size jump of up to MID_SENTENCE_SIZE_RATIO: OCR text layers fit each line's font size separately, so one
+    // paragraph reads 12.4 / 9.9 / 12.4 pt and the size check alone broke it after every line. A real heading
+    // rarely ends mid-sentence with a lowercase line below it.
+    let size_jump = (prev.dominant_font_size - cur.dominant_font_size).abs()
+        > font_size_paragraph_tolerance(prev, cur);
+    if size_jump {
+        let (a, b) = (prev.dominant_font_size, cur.dominant_font_size);
+        let ratio = a.max(b) / a.min(b).max(0.1);
+        if !(prev.region_path == cur.region_path
+            && ratio <= MID_SENTENCE_SIZE_RATIO
+            && runs_on(prev, cur))
+        {
+            return false;
+        }
     }
     // Uniform-bold ↔ non-bold transition is a paragraph break. Catches
     // body-size headings that share font size with the surrounding prose but
@@ -204,7 +284,8 @@ fn paragraph_flow(prev: &ProjectedLine, cur: &ProjectedLine, allow_hanging_inden
     // and bold-italic spans, so `line_uniform_style` yields None) adjacent to
     // a non-all-bold line is a paragraph break. Catches a bold section heading
     // hugging the body paragraph below it.
-    if line_all_bold(prev) != line_all_bold(cur) {
+    let current_all_bold = line_all_bold(cur);
+    if line_all_bold(prev) != current_all_bold {
         return false;
     }
     if prev.region_path != cur.region_path {
@@ -244,6 +325,16 @@ fn paragraph_flow(prev: &ProjectedLine, cur: &ProjectedLine, allow_hanging_inden
     let prev_bottom = prev.bbox.y + prev.bbox.height;
     let gap = cur.bbox.y - prev_bottom;
     let line_height = prev.bbox.height.max(cur.bbox.height).max(1.0);
+    // A spaced, bold lead-in after a completed sentence begins a new definition.
+    // Allow a small tolerance for platform-specific PDF font box measurements.
+    if !allow_hanging_indent
+        && !current_all_bold
+        && gap > line_height * 0.95
+        && ends_sentence_final(&prev.text)
+        && line_starts_bold(cur)
+    {
+        return false;
+    }
     gap <= line_height * PARAGRAPH_GAP_MULTIPLIER
 }
 
@@ -269,6 +360,8 @@ pub(super) struct ParaAccum {
     /// Union of every line folded into this paragraph, so the emitted block
     /// reports the whole band it covers rather than its last line.
     pub(super) bbox: Option<crate::types::Rect>,
+    /// Source items of every line folded in, in reading order.
+    pub(super) item_indices: Vec<usize>,
 }
 
 /// Append `next_line` to a paragraph accumulator. Maintains both the `raw` and
@@ -282,11 +375,15 @@ pub(super) fn append_to_paragraph(accum: &mut ParaAccum, next_line: &ProjectedLi
         return;
     }
     let next_inline = render_line_inline(next_line);
-    // A struck line has no block-level flag, so it can't use the uniform
-    // raw-text fast path — drop it to `None` to force the `inline` rendering.
-    let next_uniform: Option<SpanStyle> = line_uniform_style(next_line).filter(|s| !s.strike);
+    // Strike, underline, mono, and script have no block-level flag, so they can't use
+    // the uniform raw-text fast path — drop to `None` to force the `inline` rendering.
+    let next_uniform: Option<SpanStyle> = line_uniform_style(next_line)
+        .filter(|s| !s.strike && !s.underline && !s.mono && !s.sup && !s.sub);
 
     crate::types::Rect::extend(&mut accum.bbox, &next_line.bbox);
+    accum
+        .item_indices
+        .extend_from_slice(&next_line.span_item_indices);
 
     if accum.raw.is_empty() {
         accum.raw.push_str(&next_raw);
@@ -302,7 +399,9 @@ pub(super) fn append_to_paragraph(accum: &mut ParaAccum, next_line: &ProjectedLi
     // won't strip and falls through to a space join — exactly the prior
     // behavior, now via one helper.
     dehyphenate_join(&mut accum.raw, &next_raw, &next_raw);
-    dehyphenate_join(&mut accum.inline, &next_raw, &next_inline);
+    // the inline side first rejoins an emphasis run split at the line break ("*… Man-*" +
+    // "*ager …*"), so the hyphen is at its seam again
+    super::inline::append_inline_continuation(&mut accum.inline, &next_raw, &next_inline);
 
     // Maintain the running uniform-style flag.
     accum.uniform = match (accum.uniform, next_uniform) {
@@ -315,6 +414,41 @@ pub(super) fn append_to_paragraph(accum: &mut ParaAccum, next_line: &ProjectedLi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::markdown_layout::test_helpers::styled_line;
+
+    #[test]
+    fn spaced_bold_lead_in_tolerates_small_bbox_metric_variations() {
+        let previous = styled_line(&[("Previous sentence.", 50.0, Some("Arial"))], 0.0, 12.0);
+        let definition = |y| {
+            styled_line(
+                &[
+                    ("Term.", 50.0, Some("Arial-Bold")),
+                    (" explanation", 90.0, Some("Arial")),
+                ],
+                y,
+                12.0,
+            )
+        };
+        // PDFium reports the same nominal gap slightly below one box height
+        // on some platforms. A normally spaced continuation must still join.
+        assert!(!continues_paragraph(&previous, &definition(23.83)));
+        assert!(continues_paragraph(&previous, &definition(14.0)));
+        let open = styled_line(&[("Previous sentence", 50.0, Some("Arial"))], 0.0, 12.0);
+        assert!(continues_paragraph(&open, &definition(23.83)));
+    }
+
+    #[test]
+    fn dehyphenate_join_keeps_hard_hyphen_without_space() {
+        let mut s = String::from("2-Chloro-5-ethyl-6-methylpyridine-3-");
+        dehyphenate_join(&mut s, "carbonitrile 4a", "carbonitrile 4a");
+        assert_eq!(s, "2-Chloro-5-ethyl-6-methylpyridine-3-carbonitrile 4a");
+        let mut s = String::from("a well-");
+        dehyphenate_join(&mut s, "Known case", "Known case");
+        assert_eq!(s, "a well-Known case");
+        let mut s = String::from("ranges 5 -");
+        dehyphenate_join(&mut s, "10", "10");
+        assert_eq!(s, "ranges 5 - 10");
+    }
 
     #[test]
     fn dehyphenate_join_only_strips_before_lowercase() {
@@ -322,8 +456,9 @@ mod tests {
         dehyphenate_join(&mut s, "operate", "operate");
         assert_eq!(s, "cooperate");
 
+        // a capitalized continuation is a real compound: the hyphen stays, with no space
         let mut s = String::from("Vitamin-");
         dehyphenate_join(&mut s, "A", "A");
-        assert_eq!(s, "Vitamin- A");
+        assert_eq!(s, "Vitamin-A");
     }
 }

@@ -1,4 +1,36 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
+
+/// Built-in OCR engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OcrBackend {
+    /// Tesseract, compiled in (the `tesseract` feature).
+    #[default]
+    Tesseract,
+    /// LiteParse's own OCR models on ONNX Runtime (the `ocria-nano` feature); the models are
+    /// downloaded once with `lit models pull ocria-nano`.
+    OcriaNano,
+}
+
+impl std::str::FromStr for OcrBackend {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "tesseract" => Ok(OcrBackend::Tesseract),
+            "ocria-nano" | "ocria_nano" => Ok(OcrBackend::OcriaNano),
+            other => Err(format!(
+                "unknown OCR backend {other:?} (expected tesseract or ocria-nano)"
+            )),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
 
 /// Configuration for LiteParse document parsing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -7,14 +39,44 @@ pub struct LiteParseConfig {
     pub ocr_language: String,
     /// Whether OCR is enabled. When true, runs on text-sparse pages and embedded images.
     pub ocr_enabled: bool,
+    /// Existing full-page images to use instead of rendering for OCR, keyed by
+    /// 1-based document page number (also with target pages and batch parsing).
+    /// Missing entries use the normal renderer. Images do not force OCR or
+    /// replace requested screenshot outputs. Values are local image paths;
+    /// DPI is derived from image dimensions and the PDF page size.
+    /// Images must cover the full corrected viewport, including `/Rotate` and
+    /// `page_orientation_corrections`, with matching content/form appearances.
+    /// Cropped, deskewed or stretched images are unsupported. Paths are read
+    /// lazily and must remain available until parsing finishes.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub ocr_page_images: HashMap<u32, String>,
     /// HTTP OCR server URL (uses Tesseract if not provided)
     pub ocr_server_url: Option<String>,
     /// Extra HTTP headers sent with every request to `ocr_server_url`, as
     /// `(name, value)` pairs. Use for auth, e.g. `("Authorization", "Bearer …")`.
     /// Ignored when `ocr_server_url` is None.
     pub ocr_server_headers: Vec<(String, String)>,
+    /// Form fields sent as-is with every request to `ocr_server_url`, next to
+    /// `file` and `language` (a `language` entry here replaces it). LiteParse
+    /// adds no other field, so the caller owns flags such as
+    /// `correct_rotation` or `return_word_boxes`. Default empty.
+    #[serde(default)]
+    pub ocr_request_fields: HashMap<String, String>,
+    /// Per-page form fields, keyed by 1-based page number, merged over
+    /// `ocr_request_fields` for that page's request. Default empty.
+    #[serde(default)]
+    pub ocr_page_request_fields: HashMap<u32, HashMap<String, String>>,
     /// Path to tessdata directory. Falls back to TESSDATA_PREFIX env var if not set.
     pub tessdata_path: Option<String>,
+    /// Built-in OCR engine, used when no `ocr_server_url` is set. `None` picks ocria-nano when
+    /// its package is installed (`lit models pull ocria-nano`), else Tesseract.
+    #[serde(default)]
+    pub ocr_backend: Option<OcrBackend>,
+    /// Let ocria-nano read large pages of dense small text (newspapers, gazettes) in overlapping
+    /// tiles at full resolution. Slower on those pages (about 2.5x); other pages are unaffected.
+    /// Default `false` while it is evaluated.
+    #[serde(default)]
+    pub ocr_tiling: bool,
     /// Maximum number of pages to parse.
     pub max_pages: usize,
     /// Specific pages to parse (e.g., "1-5,10,15-20"). None means all pages.
@@ -29,12 +91,17 @@ pub struct LiteParseConfig {
     /// fatal regardless of this setting.
     #[serde(default)]
     pub continue_on_page_error: bool,
-    /// DPI for rendering pages (used for OCR and screenshots).
-    pub dpi: f32,
+    /// DPI for rendering pages (used for OCR and screenshots). `None`: 250 when ocria-nano
+    /// does the OCR (its models need it for small print), 150 otherwise.
+    #[serde(default)]
+    pub dpi: Option<f32>,
     /// Output format.
     pub output_format: OutputFormat,
     /// Keep very small text that would normally be filtered out.
     pub preserve_very_small_text: bool,
+    /// Fold typographic quotes and dashes to ASCII in native PDF text. Default true.
+    #[serde(default = "default_true")]
+    pub normalize_punctuation: bool,
     /// Password for encrypted/protected documents.
     pub password: Option<String>,
     /// Suppress progress output.
@@ -57,12 +124,24 @@ pub struct LiteParseConfig {
     pub extract_links: bool,
     /// Keep running header/footer chrome in markdown output instead of
     /// stripping it. By default the markdown renderer removes lines that
-    /// repeat in the top/bottom page bands across pages (and single-page
-    /// chrome like `Page N of M`). Set `true` to retain everything —
+    /// repeat in the top/bottom page bands across pages, single-page
+    /// chrome like `Page N of M`, and text the layout model labels as a page header / footer). Set `true` to retain everything —
     /// useful for extraction pipelines that would rather deduplicate
     /// downstream than risk losing content. Only affects Markdown output.
     #[serde(default)]
     pub keep_headers_footers: bool,
+    /// Path to a learned table-structure model (`bench/tables/export_tablenet_rs.py` output).
+    /// When set (or an ocria-nano package is installed), born-digital pages get their tables
+    /// from the model instead of the heuristic detectors wherever it finds one. Default `None`.
+    #[serde(default)]
+    pub table_model: Option<String>,
+    /// Keep native text hidden by rectangular clips. By default a word that
+    /// lies entirely outside its clip (e.g. overflow from a fixed-height
+    /// table cell, which would otherwise land in the next row) is dropped;
+    /// a partly visible word is always kept whole. Set `true` to keep all
+    /// text the PDF contains, visible or not.
+    #[serde(default)]
+    pub keep_clipped_text: bool,
     /// Extract all PDF annotations into each parsed page. Default `false`.
     /// This is independent of `extract_links`, which only controls Markdown
     /// link reconstruction.
@@ -121,6 +200,14 @@ pub struct LiteParseConfig {
     /// that prefer a degraded document over a hard failure (e.g. when the host
     /// has its own OCR fallback or treats OCR as best-effort enrichment).
     pub ocr_failure_fatal: bool,
+    /// Remove dot-screen specks from the OCR raster of 1-bit full-page scans on a
+    /// dotted or dithered background, when rendered at 200 dpi or more. Rendered
+    /// at the scan's resolution the dots read as diacritics and stray
+    /// punctuation, and servers that downscale for detection alias them. Only
+    /// pages dense with specks are touched; punctuation is several times larger
+    /// than a speck and kept. Default `true`.
+    #[serde(default = "default_true")]
+    pub ocr_despeckle_scans: bool,
     /// OCR request-hedging schedule (milliseconds) for the HTTP OCR engine.
     /// Empty (default) = no hedging. With multiple delays (e.g.
     /// `[0, 5000, 10000, 15000, 20000]`), each OCR attempt fires a duplicate
@@ -244,6 +331,18 @@ pub enum OutputFormat {
 }
 
 impl LiteParseConfig {
+    /// The table model to use: the config path, else (with ocria-nano) the installed package's.
+    pub fn effective_table_model(&self) -> Option<String> {
+        let explicit = self.table_model.clone().filter(|p| !p.is_empty());
+        // TableNet ships in the ocria-nano package and runs with that backend
+        #[cfg(all(feature = "ocria-nano", not(target_arch = "wasm32")))]
+        if explicit.is_none() && self.effective_ocr_backend() == OcrBackend::OcriaNano {
+            return crate::models::installed_table_model()
+                .map(|p| p.to_string_lossy().into_owned());
+        }
+        explicit
+    }
+
     /// Whether embedded-image extraction should run. True when
     /// `extract_images` is set, or when the legacy `ImageMode::Embed` is
     /// configured (`Embed` implies byte extraction for backwards
@@ -269,18 +368,55 @@ impl LiteParseConfig {
     /// CLI JSON never does). Word boxes extracted only for `extract_blocks`
     /// are left out there, so turning on blocks doesn't grow their text-item
     /// payload. Rust callers still get them on `ParseResult`'s items.
+    /// The built-in OCR backend a parse uses: `ocr_backend`, else ocria-nano when its package
+    /// is installed, else Tesseract.
+    pub fn effective_ocr_backend(&self) -> OcrBackend {
+        if let Some(b) = self.ocr_backend {
+            return b;
+        }
+        #[cfg(all(feature = "ocria-nano", not(target_arch = "wasm32")))]
+        if crate::ocr::ocria::installed() {
+            return OcrBackend::OcriaNano;
+        }
+        OcrBackend::Tesseract
+    }
+
+    /// The rendering resolution: `dpi`, else 250 when ocria-nano does the OCR (no
+    /// `ocr_server_url`), else [`DEFAULT_DPI`].
+    pub fn effective_dpi(&self) -> f32 {
+        self.dpi.unwrap_or(
+            if self.ocr_server_url.is_none()
+                && self.effective_ocr_backend() == OcrBackend::OcriaNano
+            {
+                OCRIA_NANO_DPI
+            } else {
+                DEFAULT_DPI
+            },
+        )
+    }
+
     pub fn output_word_boxes(&self) -> bool {
         self.emit_word_boxes || self.output_format == OutputFormat::Markdown
     }
+}
+
+/// Whether a built-in OCR engine can run without further setup: Tesseract when compiled in,
+/// else ocria-nano when compiled in and its models are installed.
+fn builtin_ocr_available() -> bool {
+    #[cfg(all(feature = "ocria-nano", not(target_arch = "wasm32")))]
+    if crate::ocr::ocria::installed() {
+        return true;
+    }
+    cfg!(feature = "tesseract")
 }
 
 impl Default for LiteParseConfig {
     fn default() -> Self {
         Self {
             ocr_language: "eng".to_string(),
-            // OCR is on by default only when a built-in engine is compiled in
-            // (the `tesseract` feature). Builds without a built-in engine
-            // (`tesseract` disabled, or WASM) default to OFF, so a consumer that
+            // OCR is on by default only when a built-in engine is available
+            // (the `tesseract` feature, or an installed `ocria-nano`). Builds
+            // without one (neither engine, or WASM) default to OFF, so a consumer that
             // just wants native text extraction works out of the box instead of
             // hitting "OCR enabled but no engine available". OCR is still fully
             // available in those builds by opting in explicitly: set
@@ -288,17 +424,23 @@ impl Default for LiteParseConfig {
             // WASM, an `ocrEngine` callback). That explicit request still fails
             // fast if no engine is reachable, so a real misconfiguration is
             // never silently swallowed.
-            ocr_enabled: cfg!(feature = "tesseract"),
+            ocr_enabled: builtin_ocr_available(),
+            ocr_page_images: HashMap::new(),
             ocr_server_url: None,
             ocr_server_headers: Vec::new(),
+            ocr_backend: None,
+            ocr_request_fields: HashMap::new(),
+            ocr_page_request_fields: HashMap::new(),
             tessdata_path: None,
             max_pages: 1000,
             target_pages: None,
             extract_screenshots: false,
             continue_on_page_error: false,
-            dpi: DEFAULT_DPI,
+            ocr_tiling: false,
+            dpi: None,
             output_format: OutputFormat::Json,
             preserve_very_small_text: false,
+            normalize_punctuation: true,
             password: None,
             quiet: false,
             num_workers: default_num_workers(),
@@ -307,6 +449,8 @@ impl Default for LiteParseConfig {
             image_output_dir: None,
             extract_links: true,
             keep_headers_footers: false,
+            table_model: None,
+            keep_clipped_text: false,
             extract_annotations: false,
             extract_form_fields: false,
             extract_structure_tree: false,
@@ -317,6 +461,7 @@ impl Default for LiteParseConfig {
             detect_screenshot_rects: false,
             render_form_fields: false,
             ocr_failure_fatal: true,
+            ocr_despeckle_scans: true,
             ocr_hedge_delays_ms: Vec::new(),
             emit_word_boxes: false,
             extract_text_metadata: false,
@@ -354,6 +499,8 @@ pub const DEFAULT_PAGE_BATCH_SIZE: usize = 25;
 /// Default render resolution for OCR rasters and screenshots
 /// (`LiteParseConfig::dpi`).
 pub const DEFAULT_DPI: f32 = 150.0;
+/// Rendering resolution with the ocria-nano OCR backend.
+pub const OCRIA_NANO_DPI: f32 = 250.0;
 
 #[doc(hidden)]
 pub fn parse_target_pages(s: &str) -> Result<Vec<u32>, String> {
@@ -446,12 +593,24 @@ mod tests {
     fn test_default_config() {
         let c = LiteParseConfig::default();
         assert_eq!(c.ocr_language, "eng");
-        // OCR defaults on only when a built-in engine is compiled in.
-        assert_eq!(c.ocr_enabled, cfg!(feature = "tesseract"));
+        // OCR defaults on only when a built-in engine is available.
+        assert_eq!(c.ocr_enabled, builtin_ocr_available());
         assert_eq!(c.max_pages, 1000);
         assert!(!c.extract_screenshots);
         assert!(!c.continue_on_page_error);
-        assert_eq!(c.dpi, DEFAULT_DPI);
+        assert_eq!(c.dpi, None);
+        // the render default follows the OCR backend (explicit here: an installed ocria-nano
+        // package would otherwise make it the default)
+        let tess = LiteParseConfig {
+            ocr_backend: Some(OcrBackend::Tesseract),
+            ..LiteParseConfig::default()
+        };
+        assert_eq!(tess.effective_dpi(), DEFAULT_DPI);
+        let nano = LiteParseConfig {
+            ocr_backend: Some(OcrBackend::OcriaNano),
+            ..LiteParseConfig::default()
+        };
+        assert_eq!(nano.effective_dpi(), OCRIA_NANO_DPI);
         assert_eq!(c.output_format, OutputFormat::Json);
         assert!(!c.preserve_very_small_text);
         assert!(!c.quiet);

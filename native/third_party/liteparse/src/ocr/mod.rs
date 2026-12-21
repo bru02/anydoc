@@ -2,14 +2,19 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(all(feature = "http-ocr", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub mod http_simple;
 #[cfg(all(feature = "oar-ocr", not(target_arch = "wasm32")))]
 pub mod oar;
+#[cfg(any(
+    all(feature = "ocria-nano", not(target_arch = "wasm32")),
+    all(feature = "ocria-nano-wasm", target_arch = "wasm32")
+))]
+pub mod ocria;
 #[cfg(all(feature = "tesseract", not(target_arch = "wasm32")))]
 pub mod tesseract;
 
-/// A single word-level OCR result with bounding box and confidence.
+/// One OCR detection, a word or a line, with its box and confidence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OcrResult {
     pub text: String,
@@ -23,22 +28,45 @@ pub struct OcrResult {
     /// to recover orientation for rotated text. None for axis-aligned-only
     /// engines (e.g. Tesseract word boxes).
     pub polygon: Option<[[f32; 2]; 4]>,
+    /// Measured word boxes in reading order, in the result's pixel space.
+    /// Used when their count equals the cleaned text's whitespace-separated words.
+    /// Output word text comes from that text. Otherwise the result keeps one box.
+    #[serde(default)]
+    pub words: Vec<OcrWord>,
+    /// The line's rotation as the engine measured it, in degrees
+    /// counter-clockwise in [0, 360). None when the engine sent no angle;
+    /// merging then infers it from the polygon's point order.
+    #[serde(default)]
+    pub rotation: Option<f32>,
+    /// A short token read from a region the detector scored under its threshold (ocria-nano's
+    /// faint pass). The table model reads it as an opaque token: see `table_model::ocr_units`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub faint: bool,
 }
 
-/// Layout of the page pixels an [`OcrEngine`] receives: rows tightly packed,
-/// top row first.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum OcrPixelFormat {
-    /// 1 byte per pixel, Rec. 601 luma.
-    Gray8,
-    /// 3 bytes per pixel: red, green, blue.
-    #[default]
-    Rgb8,
-    /// 4 bytes per pixel: blue, green, red, then an unused byte. PDFium renders
-    /// this layout natively, so the page is rasterized into the buffer the
-    /// engine receives, with no conversion pass or second page-sized buffer.
-    Bgrx8,
+/// One word an OCR engine measured inside a line-level result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrWord {
+    pub text: String,
+    /// Axis-aligned box in pixel coordinates: [x1, y1, x2, y2].
+    pub bbox: [f32; 4],
 }
+
+mod image;
+pub use image::{EncodedOcrImage, OcrImage, OcrImageFormat};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type OcrFuture<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<Vec<OcrResult>, Box<dyn std::error::Error + Send + Sync>>>
+            + Send
+            + 'a,
+    >,
+>;
+#[cfg(target_arch = "wasm32")]
+pub type OcrFuture<'a> = Pin<
+    Box<dyn Future<Output = Result<Vec<OcrResult>, Box<dyn std::error::Error + Send + Sync>>> + 'a>,
+>;
 
 pub struct OcrOptions {
     pub language: String,
@@ -46,6 +74,17 @@ pub struct OcrOptions {
     /// that can't infer DPI from raw pixel buffers (e.g. Tesseract fed RGB bytes)
     /// use this so their internal point-size estimates are correct.
     pub dpi: f32,
+    /// Form fields for this page's request (see
+    /// `LiteParseConfig::ocr_request_fields`). The HTTP engine sends them
+    /// as-is; the other engines ignore them.
+    pub request_fields: std::collections::BTreeMap<String, String>,
+    /// Read large pages of dense small text in overlapping tiles (see
+    /// `LiteParseConfig::ocr_tiling`). Only ocria-nano tiles; the other engines ignore it.
+    pub tiling: bool,
+    /// The page has native text the merge keeps, blanked out of the image: OCR only reads
+    /// what the text layer doesn't cover. ocria-nano then skips the sideways checks meant for
+    /// scans whose detection came back empty; the other engines ignore it.
+    pub native_text: bool,
 }
 
 /// On native targets, `OcrEngine` and its returned futures must be `Send` so
@@ -56,19 +95,23 @@ pub struct OcrOptions {
 #[cfg(not(target_arch = "wasm32"))]
 pub trait OcrEngine: Send + Sync {
     fn name(&self) -> &str;
+    /// Unified image entry point. The default adapter preserves existing OCR
+    /// engines by supplying pixels in their preferred format to `recognize`.
+    fn recognize_image<'a>(
+        &'a self,
+        image: &'a OcrImage,
+        options: &'a OcrOptions,
+    ) -> OcrFuture<'a> {
+        Box::pin(async move {
+            let (width, height) = image.dimensions();
+            let pixels = image.pixels(self.prefers_grayscale())?;
+            self.recognize(&pixels, width, height, options).await
+        })
+    }
     /// Whether this engine prefers a single-channel grayscale buffer: engines
     /// that binarize internally (Tesseract) do; color-trained engines want RGB.
     fn prefers_grayscale(&self) -> bool {
         false
-    }
-    /// The pixel layout `recognize` receives. Defaults to [`OcrPixelFormat::Gray8`]
-    /// when [`Self::prefers_grayscale`], otherwise [`OcrPixelFormat::Rgb8`].
-    fn pixel_format(&self) -> OcrPixelFormat {
-        if self.prefers_grayscale() {
-            OcrPixelFormat::Gray8
-        } else {
-            OcrPixelFormat::Rgb8
-        }
     }
     fn recognize<'a, 'b: 'a, 'c: 'a>(
         &'a self,
@@ -76,31 +119,29 @@ pub trait OcrEngine: Send + Sync {
         width: u32,
         height: u32,
         options: &'b OcrOptions,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<Vec<OcrResult>, Box<dyn std::error::Error + Send + Sync>>>
-                + Send
-                + '_,
-        >,
-    >;
+    ) -> OcrFuture<'a>;
 }
 
 #[cfg(target_arch = "wasm32")]
 pub trait OcrEngine: Send + Sync {
     fn name(&self) -> &str;
+    /// Unified image entry point. The default adapter preserves existing OCR
+    /// engines by supplying pixels in their preferred format to `recognize`.
+    fn recognize_image<'a>(
+        &'a self,
+        image: &'a OcrImage,
+        options: &'a OcrOptions,
+    ) -> OcrFuture<'a> {
+        Box::pin(async move {
+            let (width, height) = image.dimensions();
+            let pixels = image.pixels(self.prefers_grayscale())?;
+            self.recognize(&pixels, width, height, options).await
+        })
+    }
     /// Whether this engine prefers a single-channel grayscale buffer: engines
     /// that binarize internally (Tesseract) do; color-trained engines want RGB.
     fn prefers_grayscale(&self) -> bool {
         false
-    }
-    /// The pixel layout `recognize` receives. Defaults to [`OcrPixelFormat::Gray8`]
-    /// when [`Self::prefers_grayscale`], otherwise [`OcrPixelFormat::Rgb8`].
-    fn pixel_format(&self) -> OcrPixelFormat {
-        if self.prefers_grayscale() {
-            OcrPixelFormat::Gray8
-        } else {
-            OcrPixelFormat::Rgb8
-        }
     }
     fn recognize<'a, 'b: 'a, 'c: 'a>(
         &'a self,
@@ -108,12 +149,7 @@ pub trait OcrEngine: Send + Sync {
         width: u32,
         height: u32,
         options: &'b OcrOptions,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<Vec<OcrResult>, Box<dyn std::error::Error + Send + Sync>>>
-                + '_,
-        >,
-    >;
+    ) -> OcrFuture<'a>;
 }
 
 #[cfg(test)]
@@ -145,6 +181,9 @@ mod tests {
                     bbox: [0.0, 0.0, 10.0, 10.0],
                     confidence: 0.9,
                     polygon: None,
+                    rotation: None,
+                    words: Vec::new(),
+                    faint: false,
                 }])
             })
         }
@@ -157,6 +196,9 @@ mod tests {
         let opts = OcrOptions {
             language: "eng".into(),
             dpi: 150.0,
+            request_fields: Default::default(),
+            tiling: false,
+            native_text: false,
         };
         let r = engine.recognize(&[], 1, 1, &opts).await.unwrap();
         assert_eq!(r.len(), 1);

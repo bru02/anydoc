@@ -50,7 +50,8 @@ pub(super) fn normalize_for_repetition(s: &str) -> String {
     out
 }
 
-/// Cross-page repetition detector. Returns the set of normalized strings that
+/// Cross-page repetition detector. Returns normalized strings prefixed with
+/// `h:` or `f:` to retain their margin band. Each key must
 /// appear in the top or bottom band of ≥ `HEADER_FOOTER_MIN_FRACTION` of
 /// pages (capped below by `HEADER_FOOTER_MIN_PAGES`). The caller uses this to
 /// filter `ProjectedLine`s before classification.
@@ -124,12 +125,16 @@ pub fn compute_header_footer_set(pages: &[ParsedPage]) -> std::collections::Hash
                 .push((norm, stats.is_chrome_pattern));
         }
     }
-    for keys in qualified.into_values() {
+    // Keep the band through lookup: a repeated footer page number normalizes
+    // to `#`, which must not remove a numeric plot label in the header band.
+    // Figure overlap alone is insufficient to exempt text: logos overlap real
+    // running headers too, so those still need repetition-based removal.
+    for (band, keys) in qualified {
         let non_pattern = keys.iter().filter(|(_, pat)| !pat).count();
         let letterhead = non_pattern > MAX_REPEATED_LINES_PER_BAND;
         for (norm, is_pattern) in keys {
             if is_pattern || !letterhead {
-                set.insert(norm);
+                set.insert(format!("{band}:{norm}"));
             }
         }
     }
@@ -309,6 +314,89 @@ fn has_digit_range(t: &str) -> bool {
 /// consistently (e.g. per-page citation tags). Conservative by design —
 /// requires a strong signature (pattern OR clear size delta) plus an
 /// isolation gap, so real titles and section headings are preserved.
+/// Page bands (fractions of the page height) inside which a layout-model furniture block may strip text.
+const FURNITURE_BAND_FRACTION: f32 = 0.2;
+
+/// Indices of `page.projected_lines` at least half covered by layout-model `PageHeader` / `PageFooter` blocks
+/// in the top / bottom page band: running chrome the model saw on this page alone, which the
+/// cross-page repetition set cannot catch on a one-page document. Rotated lines are skipped (their
+/// projection frame is not the page frame).
+pub fn model_furniture_lines(page: &ParsedPage) -> std::collections::HashSet<usize> {
+    use crate::table_model::BLOCK_CLASSES;
+    let mut out = std::collections::HashSet::new();
+    let h = page.page_height;
+    if h <= 0.0 || page.model_blocks.is_empty() {
+        return out;
+    }
+    let furniture: Vec<&crate::types::Rect> = page
+        .model_blocks
+        .iter()
+        .filter(|b| matches!(BLOCK_CLASSES[b.class], "PageHeader" | "PageFooter"))
+        .map(|b| &b.bbox)
+        .collect();
+    let body: Vec<&crate::types::Rect> = page
+        .model_blocks
+        .iter()
+        .filter(|b| !matches!(BLOCK_CLASSES[b.class], "PageHeader" | "PageFooter"))
+        .map(|b| &b.bbox)
+        .collect();
+    let (top, bottom) = (
+        h * FURNITURE_BAND_FRACTION,
+        h * (1.0 - FURNITURE_BAND_FRACTION),
+    );
+    // the model's blocks are in page space; a projected line's box can be in the projection's reflowed space
+    let pboxes = super::line_page_boxes(page, &page.projected_lines);
+    for (idx, line) in page.projected_lines.iter().enumerate() {
+        if line.text.trim().is_empty() || super::classify::is_rotated_line(line) {
+            continue;
+        }
+        let b = &pboxes[idx];
+        if !(b.y + b.height <= top || b.y >= bottom) {
+            continue;
+        }
+        // At least half the line's width under furniture blocks at its height: a projected line can span two
+        // side-by-side header blocks (left / right running heads), with its centre in the gap between them.
+        let cy = b.y + b.height / 2.0;
+        // Share of the line's text (span widths, not its box: "MUSIC .......... 35" is one wide line whose two
+        // words each sit in a small header block) inside furniture blocks at its height.
+        let at_cy = |r: &crate::types::Rect| r.y <= cy && cy <= r.y + r.height;
+        let span_overlap = |r: &crate::types::Rect| -> f32 {
+            line.spans
+                .iter()
+                .map(|sp| ((sp.x + sp.width).min(r.x + r.width) - sp.x.max(r.x)).max(0.0))
+                .sum()
+        };
+        let ink: f32 = line.spans.iter().map(|sp| sp.width.max(0.0)).sum();
+        let covered: f32 = furniture
+            .iter()
+            .filter(|r| at_cy(r))
+            .map(|r| span_overlap(r))
+            .sum();
+        if ink > 0.0 && covered >= 0.5 * ink {
+            out.insert(idx);
+            continue;
+        }
+        // A line in no body block (letterhead logos, address strips beside a footer): furniture when it lies
+        // beyond every body block toward the page edge, clear of them, so a table row or caption the model
+        // missed inside the content area stays.
+        let unblocked = !body.iter().any(|r| at_cy(r) && span_overlap(r) > 0.0);
+        if unblocked && !body.is_empty() {
+            // separated from the body by at least a line's height: a paragraph's last line just past a model block
+            // that ends a little short is body text
+            let gap = b.height.max(1.0);
+            let beyond = if cy < h / 2.0 {
+                body.iter().all(|r| r.y >= b.y + b.height + gap)
+            } else {
+                body.iter().all(|r| r.y + r.height <= b.y - gap)
+            };
+            if beyond {
+                out.insert(idx);
+            }
+        }
+    }
+    out
+}
+
 pub fn detect_single_page_chrome(
     page: &ParsedPage,
     body_size: f32,
@@ -335,7 +423,10 @@ pub fn detect_single_page_chrome(
 
     for (idx, line) in page.projected_lines.iter().enumerate() {
         let text = line.text.trim();
-        if text.is_empty() {
+        // Running chrome is horizontal text; a rotated line (a sideways table, which projection
+        // sets upright in a frame taller than the page) would otherwise sit in the "bottom band"
+        // and its year-led rows match the date pattern.
+        if text.is_empty() || super::classify::is_rotated_line(line) {
             continue;
         }
         let in_top = bots[idx] <= top_cutoff;
@@ -354,33 +445,53 @@ pub fn detect_single_page_chrome(
             line.bbox.height.max(1.0)
         };
         let required_gap = SP_ISOLATION_GAP_RATIO * gap_ref;
-        // Isolation: gap to the nearest neighbor line (by y) on the body
-        // side must be ≥ required_gap. Multi-line chrome counts as one
-        // unit — we check the gap from this group's outer edge to the
-        // nearest *non-chrome-candidate* line. As a simple proxy, look
-        // at the nearest line in y-order whose pattern doesn't match.
-        let isolated = if in_top {
-            page.projected_lines
-                .iter()
-                .enumerate()
-                .filter(|(j, l)| {
-                    *j != idx && tops[*j] > bots[idx] && !matches_chrome_pattern(l.text.trim())
+        // Isolation: the gap from the chrome group's outer edge to the nearest line on the
+        // body side must be >= required_gap. Multi-line chrome counts as one unit: the group
+        // grows through band lines that match the chrome pattern and sit tight against it.
+        // (Skipping every pattern-matching line instead let a page whose body is itself a list
+        // of URLs, such as a reference list, lose its first entries as chrome: every line
+        // below was skipped, so nothing ever broke the isolation.)
+        let is_candidate = |j: usize| {
+            let band = if in_top {
+                bots[j] <= top_cutoff
+            } else {
+                tops[j] >= bottom_cutoff
+            };
+            band && matches_chrome_pattern(page.projected_lines[j].text.trim())
+        };
+        let mut edge = if in_top { bots[idx] } else { tops[idx] };
+        let isolated = loop {
+            let next = (0..tops.len())
+                .filter(|&j| {
+                    j != idx
+                        && if in_top {
+                            tops[j] > edge
+                        } else {
+                            bots[j] < edge
+                        }
                 })
-                .map(|(j, _)| tops[j] - bots[idx])
-                .min_by(|a, b| a.total_cmp(b))
-                .map(|gap| gap >= required_gap)
-                .unwrap_or(true)
-        } else {
-            page.projected_lines
-                .iter()
-                .enumerate()
-                .filter(|(j, l)| {
-                    *j != idx && bots[*j] < tops[idx] && !matches_chrome_pattern(l.text.trim())
-                })
-                .map(|(j, _)| tops[idx] - bots[j])
-                .min_by(|a, b| a.total_cmp(b))
-                .map(|gap| gap >= required_gap)
-                .unwrap_or(true)
+                .min_by(|&a, &b| {
+                    if in_top {
+                        tops[a].total_cmp(&tops[b])
+                    } else {
+                        bots[b].total_cmp(&bots[a])
+                    }
+                });
+            let Some(next) = next else {
+                break true;
+            };
+            let gap = if in_top {
+                tops[next] - edge
+            } else {
+                edge - bots[next]
+            };
+            if gap >= required_gap {
+                break true;
+            }
+            if !is_candidate(next) {
+                break false;
+            }
+            edge = if in_top { bots[next] } else { tops[next] };
         };
         if !isolated {
             continue;
@@ -409,8 +520,8 @@ pub fn detect_single_page_chrome(
 }
 
 /// Returns true if `line` (located on `page`) matches the running
-/// header/footer set: the line sits in the top or bottom band AND its
-/// normalized text is in `header_footer`.
+/// header/footer set: both the margin band and normalized text must match.
+/// This preserves top-band content when only footer text repeats, and vice versa.
 pub(super) fn is_header_or_footer(
     line: &ProjectedLine,
     page: &ParsedPage,
@@ -421,12 +532,10 @@ pub(super) fn is_header_or_footer(
     }
     let header_cutoff = page.page_height * HEADER_BAND_FRACTION;
     let footer_cutoff = page.page_height * (1.0 - FOOTER_BAND_FRACTION);
-    let in_band = line.bbox.y <= header_cutoff || line.bbox.y + line.bbox.height >= footer_cutoff;
-    if !in_band {
-        return false;
-    }
     let norm = normalize_for_repetition(line.text.trim());
-    header_footer.contains(&norm)
+    (line.bbox.y <= header_cutoff && header_footer.contains(&format!("h:{norm}")))
+        || (line.bbox.y + line.bbox.height >= footer_cutoff
+            && header_footer.contains(&format!("f:{norm}")))
 }
 
 #[cfg(test)]
@@ -449,8 +558,46 @@ mod tests {
             header_footer_page(3, "Acme Confidential", "Page 3 of 3", "Body three."),
         ];
         let set = compute_header_footer_set(&pages);
-        assert!(set.contains("acme confidential"));
-        assert!(set.contains("page # of #"));
+        assert!(set.contains("h:acme confidential"));
+        assert!(set.contains("f:page # of #"));
+    }
+
+    #[test]
+    fn footer_repetition_does_not_remove_a_top_band_axis_label() {
+        let mut pages: Vec<_> = (1..=3)
+            .map(|n| header_footer_page(n, "", &n.to_string(), "Body text."))
+            .collect();
+        let mut axis = line("20", 350.0, 10.0, 5.0, 36.0);
+        axis.in_figure = true;
+        pages[2].projected_lines.push(axis);
+        let set = compute_header_footer_set(&pages);
+        assert!(set.contains("f:#"));
+        assert!(!is_header_or_footer(
+            pages[2].projected_lines.last().unwrap(),
+            &pages[2],
+            &set
+        ));
+        assert!(is_header_or_footer(
+            &pages[2].projected_lines[2],
+            &pages[2],
+            &set
+        ));
+    }
+
+    #[test]
+    fn repeating_headers_inside_graphic_bounds_are_still_removed() {
+        let mut pages: Vec<_> = (1..=3)
+            .map(|n| header_footer_page(n, "Quarterly summary", "", "Body text."))
+            .collect();
+        for page in &mut pages {
+            page.projected_lines[0].in_figure = true;
+        }
+        let set = compute_header_footer_set(&pages);
+        assert!(is_header_or_footer(
+            &pages[0].projected_lines[0],
+            &pages[0],
+            &set
+        ));
     }
 
     #[test]
@@ -475,7 +622,7 @@ mod tests {
         }
         let set = compute_header_footer_set(&pages);
         // "shared body text" sits mid-page — never matched.
-        assert!(!set.contains("shared body text"));
+        assert!(!set.contains("h:shared body text"));
     }
 
     use super::super::test_helpers::{line, page};
@@ -527,9 +674,9 @@ mod tests {
         ];
         let pages = vec![letterhead_page(1, &head), letterhead_page(2, &head)];
         let set = compute_header_footer_set(&pages);
-        assert!(set.contains("page # of #"));
-        assert!(!set.contains("acme supply co"));
-        assert!(!set.contains("terms net #"));
+        assert!(set.contains("h:page # of #"));
+        assert!(!set.contains("h:acme supply co"));
+        assert!(!set.contains("h:terms net #"));
     }
 
     #[test]
@@ -539,9 +686,9 @@ mod tests {
         let head = ["Acme Corp", "Quarterly Report", "Confidential"];
         let pages = vec![letterhead_page(1, &head), letterhead_page(2, &head)];
         let set = compute_header_footer_set(&pages);
-        assert!(set.contains("acme corp"));
-        assert!(set.contains("quarterly report"));
-        assert!(set.contains("confidential"));
+        assert!(set.contains("h:acme corp"));
+        assert!(set.contains("h:quarterly report"));
+        assert!(set.contains("h:confidential"));
     }
 
     // ----- single-page chrome detector tests -----
@@ -650,5 +797,51 @@ mod tests {
             "no isolation gap means it's part of body, got {:?}",
             strip
         );
+    }
+
+    #[test]
+    fn reference_list_at_the_top_is_not_chrome() {
+        // ParseBench text_simple__references: a page that is a list of URLs. Every entry
+        // matches the chrome pattern, the first few sit in the top band, and the list runs
+        // on tight below it, so none of them is isolated.
+        let mut lines = vec![line("References", 50.0, 20.0, 16.0, 16.0)];
+        for k in 0..12 {
+            let y = 46.0 + 17.0 * k as f32;
+            lines.push(line(
+                &format!("[{}] https://example.org/ref/{k}", k + 1),
+                50.0,
+                y,
+                14.0,
+                11.0,
+            ));
+        }
+        let p = page(lines);
+        let strip = detect_single_page_chrome(&p, 11.0);
+        assert!(
+            strip.is_empty(),
+            "reference entries stripped as chrome: {:?}",
+            strip
+        );
+    }
+
+    #[test]
+    fn stacked_top_chrome_lines_strip_as_one_group() {
+        // Two tight chrome lines over a clear gap still strip together.
+        let lines = vec![
+            line("https://doi.org/10.1000/xyz", 50.0, 20.0, 10.0, 10.0),
+            line(
+                "Downloaded from https://example.org",
+                50.0,
+                31.0,
+                10.0,
+                10.0,
+            ),
+            line("Main Body Title", 50.0, 200.0, 14.0, 14.0),
+            line("Body prose line one.", 50.0, 220.0, 10.0, 10.0),
+        ];
+        let p = page(lines);
+        let strip = detect_single_page_chrome(&p, 10.0);
+        assert!(strip.contains(&0) && strip.contains(&1), "{:?}", strip);
+        assert!(!strip.contains(&2));
     }
 }
