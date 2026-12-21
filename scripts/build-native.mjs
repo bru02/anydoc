@@ -35,8 +35,19 @@ async function download(asset) {
   return directory;
 }
 
+/** The deployment target the binary was linked for (LC_BUILD_VERSION minos). */
+function minimumOS(binary) {
+  const result = spawnSync("otool", ["-l", binary], { encoding: "utf8" });
+  const minimum = result.stdout?.match(/^\s*minos\s+(\S+)/m)?.[1];
+  if (result.status !== 0 || !minimum) throw new Error(`Couldn't read the minimum OS of ${binary}`);
+  return minimum;
+}
+
 async function framework(vendor, destination, simulator) {
   await mkdir(destination, { recursive: true });
+  // App Store Connect rejects a framework whose plist names a lower minimum
+  // than its binary (ITMS-90208), so copy the one PDFium was linked for.
+  const minimum = minimumOS(path.join(vendor, "lib/libpdfium.dylib"));
   await cp(path.join(vendor, "lib/libpdfium.dylib"), path.join(destination, "pdfium"));
   run("install_name_tool", ["-id", "@rpath/pdfium.framework/pdfium", path.join(destination, "pdfium")]);
   await writeFile(path.join(destination, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
@@ -48,7 +59,7 @@ async function framework(vendor, destination, simulator) {
 <key>CFBundlePackageType</key><string>FMWK</string>
 <key>CFBundleShortVersionString</key><string>158.0.8058</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>MinimumOSVersion</key><string>17.0</string>
+<key>MinimumOSVersion</key><string>${minimum}</string>
 <key>CFBundleSupportedPlatforms</key><array><string>${simulator ? "iPhoneSimulator" : "iPhoneOS"}</string></array>
 </dict></plist>\n`);
 }
