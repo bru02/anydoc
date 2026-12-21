@@ -2,7 +2,7 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "http-ocr", not(target_arch = "wasm32")))]
 pub mod http_simple;
 #[cfg(all(feature = "oar-ocr", not(target_arch = "wasm32")))]
 pub mod oar;

@@ -11,7 +11,7 @@ use crate::config::{LiteParseConfig, parse_target_pages};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::conversion;
 use crate::error::LiteParseError;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "http-ocr", not(target_arch = "wasm32")))]
 use crate::ocr::http_simple::HttpOcrEngine;
 #[cfg(feature = "tesseract")]
 use crate::ocr::tesseract::TesseractOcrEngine;
@@ -407,6 +407,11 @@ impl LiteParse {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            #[cfg(not(feature = "http-ocr"))]
+            if self.config.ocr_server_url.is_some() {
+                return Err("an OCR server URL needs the http-ocr feature".into());
+            }
+            #[cfg(feature = "http-ocr")]
             if let Some(ref url) = self.config.ocr_server_url {
                 return Ok(Some(std::sync::Arc::new(
                     HttpOcrEngine::with_headers(
