@@ -29,7 +29,11 @@ resolver = "2"
 default = [
     "tesseract",
     "ocria-nano",
+    "http-ocr",
 ]
+# OCR through a remote server. Off for embedders with their own engine, such as
+# mobile apps using the platform OCR, so they don't link an HTTP and TLS stack.
+http-ocr = ["dep:reqwest"]
 oar-ocr = ["dep:oar-ocr"]
 oar-ocr-auto-download = [
     "oar-ocr",
@@ -66,6 +70,7 @@ ocr-serve = [
     "tokio/signal",
 ]
 ocria-nano = [
+    "dep:reqwest",
     "dep:ort",
     "dep:unicode-bidi",
     "dep:sha2",
@@ -83,7 +88,10 @@ ocria-tract = [
     "dep:tract-onnx",
 ]
 projection-dump = []
-tesseract = ["dep:tesseract-rs"]
+tesseract = [
+    "dep:tesseract-rs",
+    "dep:reqwest",
+]
 
 [lib]
 name = "liteparse"
@@ -230,9 +238,18 @@ features = ["reader"]
 [dependencies.flate2]
 version = "1.1.9"
 
+# Decode the image formats documents and scans arrive in, and encode PNG/JPEG.
+# default-formats would also link an AV1 encoder, OpenEXR, HDR and others.
 [dependencies.image]
 version = "0.25"
-features = ["default-formats"]
+features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+    "tiff",
+]
 default-features = false
 
 [dependencies.matrixmultiply]
@@ -256,6 +273,7 @@ package = "liteparse-pdfium-sys"
 
 [dependencies.reqwest]
 version = "0.13.3"
+optional = true
 features = [
     "json",
     "form",

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use liteparse::config::{CropBox, PageOrientationCorrection};
-use liteparse::ocr::{OcrEngine, OcrImage, OcrOptions, OcrResult};
+use liteparse::ocr::{OcrEngine, OcrImage, OcrOptions, OcrPixelFormat, OcrResult};
 use liteparse::stages::{self, Library};
 use liteparse::types::PdfInput;
 use liteparse::{LiteParse, LiteParseConfig};
@@ -239,8 +239,8 @@ fn encoded_images_stay_decoded_when_native_text_must_be_masked() {
         .remove(0);
     assert!(matches!(reused.image, OcrImage::Pixels { .. }));
     assert_eq!(
-        reused.image.pixels(false).unwrap(),
-        baseline.image.pixels(false).unwrap()
+        reused.image.pixels(OcrPixelFormat::Rgb8).unwrap(),
+        baseline.image.pixels(OcrPixelFormat::Rgb8).unwrap()
     );
 }
 
@@ -268,7 +268,7 @@ fn encoded_images_with_exif_rotation_use_pixels_to_preserve_page_coordinates() {
     assert!(matches!(image, OcrImage::Pixels { .. }));
     assert_eq!(image.dimensions(), (72, 144));
     assert_eq!(
-        image.pixels(false).unwrap().as_ref(),
+        image.pixels(OcrPixelFormat::Rgb8).unwrap().as_ref(),
         image::load_from_memory(&jpeg).unwrap().into_rgb8().as_raw()
     );
 }

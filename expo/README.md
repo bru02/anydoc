@@ -48,7 +48,7 @@ adapter when changing them. OCR quality remains a runtime option.
 - A dedicated serial background queue runs the parser. Rust also serializes
   entry points to bound concurrent memory. Neither parsing nor waiting for the
   parser runs on JS/UI threads.
-- PDFs use native LiteParse 2.17.0 and bundled PDFium. PDFium reads the file
+- PDFs use native LiteParse 2.26.0 and bundled PDFium. PDFium reads the file
   using random access. Without OCR, LiteParse processes eight pages per batch and drops each
   batch before continuing. Text returns once, bounded by `maxChars`; processing
   stops early when this cap is reached. The API does not expose a live text stream.
@@ -126,9 +126,9 @@ It never boots a simulator or emulator. Push a new `native-v*` tag to publish
 the artifacts; commit their SHA-256 values to `native/artifacts.json` before
 consumers adopt that package revision. Tags/assets must not be overwritten.
 PDFium mobile binaries use the same patched build as LiteParse's desktop engine:
-Chromium base `a5a7089234f121990b336b3841008009dca143bf` on `chromium/8058`,
+Chromium base `ae33e57aff13857a4dd73b4bf59d399ab6d51da7` on `chromium/8193`,
 with run-llama's LlamaParse patch set applied by
-[`steps/03-patch.sh`](https://github.com/run-llama/pdfium-binaries/blob/f15f55200f695a13c2ca3aab35f8aa40a596b2f7/steps/03-patch.sh).
+[`steps/03-patch.sh`](https://github.com/run-llama/pdfium-binaries/blob/ab2512e3e1b351cec09b3add9afdfabf9540ced5/steps/03-patch.sh).
 The build/source revisions are in `native/pdfium.json`; host-test inputs are
 pinned by SHA-256. Stock PDFium lacks required fork exports and must not be
 substituted.

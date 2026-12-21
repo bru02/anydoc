@@ -1,10 +1,10 @@
 {
   "repository": "run-llama/pdfium-binaries",
-  "tag": "chromium/8058",
-  "buildCommit": "f15f55200f695a13c2ca3aab35f8aa40a596b2f7",
-  "sourceCommit": "a5a7089234f121990b336b3841008009dca143bf",
+  "tag": "chromium/8193",
+  "buildCommit": "ab2512e3e1b351cec09b3add9afdfabf9540ced5",
+  "sourceCommit": "ae33e57aff13857a4dd73b4bf59d399ab6d51da7",
   "assets": {
-    "pdfium-mac-arm64": "df8d1016fc36c2651b368ca13b992ae3bb6b6020d12f2d24443bf13cf76ea593",
-    "pdfium-mac-x64": "f472eb06b4f556abae749a9fac8aff7da394348096c0d0c9fe45fd50639b98ce"
+    "pdfium-mac-arm64": "aa30b19e440283100ca716ed3f9cd920a2069e52de0dfbcfc614ab3f21df6ff8",
+    "pdfium-mac-x64": "ad35a5b886f72134bbdb817f17ff7c76df50faf191d8f75688ece68f22506975"
   }
 }

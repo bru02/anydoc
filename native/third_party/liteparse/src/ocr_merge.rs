@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::LiteParseError;
-use crate::ocr::{OcrEngine, OcrImage, OcrOptions, OcrResult};
+use crate::ocr::{OcrEngine, OcrImage, OcrOptions, OcrPixelFormat, OcrResult};
 use crate::types::{CutAxis, Page, ParsedPage, Rect, Region, RegionKind, TextItem, WordBox};
 #[cfg(target_arch = "wasm32")]
 use futures_util::{
@@ -102,10 +102,10 @@ pub struct OcrRenderOptions {
     /// dpis in one call (the raster's `dpi` reports which). `None` or
     /// `Some(0)` leaves `dpi` alone.
     pub max_long_edge: Option<u32>,
-    /// Use luma instead of RGB when rendering or materializing pixels for
-    /// masking. Encoded inputs retain their format; recognizers choose how
-    /// to decode them (see `OcrEngine::prefers_grayscale`).
-    pub grayscale: bool,
+    /// Pixel layout to render or materialize for masking (see
+    /// `OcrEngine::pixel_format`). Encoded inputs retain their format;
+    /// recognizers choose how to decode them.
+    pub pixel_format: OcrPixelFormat,
     /// Paint form-field appearances into the raster (runs document actions).
     pub render_form_fields: bool,
     /// Keep going when one page fails to render (it keeps its native text).
@@ -137,7 +137,7 @@ impl Default for OcrRenderOptions {
             dpi: crate::config::DEFAULT_DPI,
             page_images: HashMap::new(),
             max_long_edge: None,
-            grayscale: false,
+            pixel_format: OcrPixelFormat::Rgb8,
             render_form_fields: false,
             continue_on_page_error: false,
             reflatten_pages: HashSet::new(),
@@ -1032,9 +1032,11 @@ fn despeckle(pixels: &mut [u8], width: usize, height: usize, channels: usize, dp
     let max_area = (DESPECKLE_MAX_AREA_PX * scale * scale).round() as usize;
     let max_side = (DESPECKLE_MAX_SIDE_PX * scale).round() as usize;
     let row = width * channels;
+    // BGRx's fourth byte carries no color, so at most three bytes count.
+    let colors = channels.min(3);
     let dark = |y: usize, x: usize| {
-        let px = &pixels[y * row + x * channels..y * row + (x + 1) * channels];
-        px.iter().map(|&v| v as usize).sum::<usize>() < 128 * channels
+        let px = &pixels[y * row + x * channels..y * row + x * channels + colors];
+        px.iter().map(|&v| v as usize).sum::<usize>() < 128 * colors
     };
 
     // Runs of dark pixels, row by row: (y, x0, x1) inclusive.
@@ -1178,7 +1180,7 @@ pub(crate) fn render_pages_for_ocr_capped(
         dpi,
         page_images,
         max_long_edge,
-        grayscale,
+        pixel_format,
         render_form_fields,
         continue_on_page_error,
         reflatten_pages: flatten_page_numbers,
@@ -1187,9 +1189,9 @@ pub(crate) fn render_pages_for_ocr_capped(
         request_fields,
         page_request_fields,
     } = options;
-    let (dpi, grayscale, render_form_fields, continue_on_page_error) = (
+    let (dpi, pixel_format, render_form_fields, continue_on_page_error) = (
         *dpi,
-        *grayscale,
+        *pixel_format,
         *render_form_fields,
         *continue_on_page_error,
     );
@@ -1287,14 +1289,20 @@ pub(crate) fn render_pages_for_ocr_capped(
                         eff_dpi = max_dpi;
                     }
                 }
-                let bitmap = page_obj.render_with_form(eff_dpi, form.as_ref())?;
-                let width = bitmap.width() as u32;
-                let height = bitmap.height() as u32;
-                // Grayscale or RGB per the engine; see `OcrEngine::prefers_grayscale`.
-                let mut data = if grayscale {
-                    bitmap.to_luma()
-                } else {
-                    bitmap.to_rgb()
+                // The engine's layout; see `OcrEngine::pixel_format`. BGRx is
+                // rendered in place, the others converted from PDFium's BGRA.
+                let (mut data, width, height) = match pixel_format {
+                    OcrPixelFormat::Bgrx8 => {
+                        page_obj.render_bgrx_with_form(eff_dpi, form.as_ref())?
+                    }
+                    format => {
+                        let bitmap = page_obj.render_with_form(eff_dpi, form.as_ref())?;
+                        let data = match format {
+                            OcrPixelFormat::Gray8 => bitmap.to_luma(),
+                            _ => bitmap.to_rgb(),
+                        };
+                        (data, bitmap.width() as u32, bitmap.height() as u32)
+                    }
                 };
                 // A 1-bit scan on a dotted or dithered background: drop the specks before OCR.
                 // Rendered at the scan's resolution they read as diacritics and stray
@@ -1304,7 +1312,7 @@ pub(crate) fn render_pages_for_ocr_capped(
                         &mut data,
                         width as usize,
                         height as usize,
-                        if grayscale { 1 } else { 3 },
+                        pixel_format.bytes_per_pixel(),
                         eff_dpi,
                     );
                 }
@@ -1313,7 +1321,7 @@ pub(crate) fn render_pages_for_ocr_capped(
                         data,
                         width,
                         height,
-                        grayscale,
+                        format: pixel_format,
                     },
                     eff_dpi,
                 )
@@ -1322,19 +1330,19 @@ pub(crate) fn render_pages_for_ocr_capped(
             // engine can never receive stale encoded bytes after native masking.
             if mask_native {
                 let (width, height) = image.dimensions();
-                let mut data = image.into_pixels(grayscale)?;
+                let mut data = image.into_pixels(pixel_format)?;
                 mask_native_text(
                     &mut data,
                     width,
                     height,
                     page,
-                    if grayscale { 1 } else { 3 },
+                    pixel_format.bytes_per_pixel(),
                 );
                 image = OcrImage::Pixels {
                     data,
                     width,
                     height,
-                    grayscale,
+                    format: pixel_format,
                 };
             }
 
@@ -4104,7 +4112,7 @@ mod tests {
                 data: vec![0u8],
                 width: 1,
                 height: 1,
-                grayscale: true,
+                format: OcrPixelFormat::Gray8,
             },
             dpi: 72.0,
         }

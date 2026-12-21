@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use liteparse::config::{CropBox, ImageMode, OcrBackend, OutputFormat, PageOrientationCorrection};
-use liteparse::ocr::{OcrEngine, OcrOptions, OcrResult};
+use liteparse::ocr::{OcrEngine, OcrOptions, OcrPixelFormat, OcrResult};
 use liteparse::stages::{self, Library};
 use liteparse::types::{Page, ParsedPage, PdfInput};
 use liteparse::{LiteParse, LiteParseConfig, ParseResult};
@@ -237,7 +237,9 @@ async fn compose_with(
     let want_doc_meta = config.extract_document_metadata && !_guard.is_converted();
 
     let engine = parser.ocr_engine().unwrap();
-    let grayscale = engine.as_ref().is_some_and(|e| e.prefers_grayscale());
+    let pixel_format = engine
+        .as_ref()
+        .map_or(Default::default(), |e| e.pixel_format());
 
     // ── pdfium-bound: open, document facts, extract, complexity, screenshots
     let lib = Library::init();
@@ -274,7 +276,7 @@ async fn compose_with(
         &parser.extract_request(target_pages.as_deref(), config.max_pages),
     )
     .unwrap();
-    let ocr_render_options = parser.ocr_render_options(grayscale, &extracted);
+    let ocr_render_options = parser.ocr_render_options(pixel_format, &extracted);
     let screenshot_options = parser.screenshot_options(config.continue_on_page_error);
     // Extraction may have flattened form widgets into the open document;
     // screenshots that paint form fields need a document it did not touch.
@@ -951,7 +953,7 @@ fn ocr_page_request_fields_merge_over_the_base() {
     let options = stages::OcrRenderOptions {
         max_rasters: 0,
         selection: Some(numbers.iter().copied().collect()),
-        ..parser.ocr_render_options(false, &extracted)
+        ..parser.ocr_render_options(OcrPixelFormat::Rgb8, &extracted)
     };
     let (rasters, _) = stages::render_for_ocr(&document, &extracted.pages, 0, &options).unwrap();
     let got: BTreeMap<u32, BTreeMap<String, String>> = rasters
@@ -1305,7 +1307,7 @@ fn dark_pixels(bits: u8, despeckle: bool) -> usize {
         .pages;
     let options = stages::OcrRenderOptions {
         dpi: 300.0, // 1 image px per raster px
-        grayscale: true,
+        pixel_format: OcrPixelFormat::Gray8,
         despeckle_scans: despeckle,
         ..stages::OcrRenderOptions::default()
     };
@@ -1313,7 +1315,7 @@ fn dark_pixels(bits: u8, despeckle: bool) -> usize {
     assert_eq!(rasters.len(), 1, "an image-only page needs OCR");
     rasters[0]
         .image
-        .pixels(true)
+        .pixels(OcrPixelFormat::Gray8)
         .unwrap()
         .iter()
         .filter(|&&p| p < 128)

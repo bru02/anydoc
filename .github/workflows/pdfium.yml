@@ -21,8 +21,8 @@ jobs:
     runs-on: ${{ inputs.os == 'ios' && 'macos-15' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     env:
-      PDFium_BRANCH: chromium/8058
-      PDFium_VERSION: 158.0.8058.0
+      PDFium_BRANCH: chromium/8193
+      PDFium_VERSION: 160.0.8193.0
       PDFium_TARGET_OS: ${{ inputs.os }}
       PDFium_TARGET_CPU: ${{ inputs.cpu }}
       PDFium_TARGET_ENVIRONMENT: ${{ inputs.environment }}
@@ -36,14 +36,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: run-llama/pdfium-binaries
-          ref: f15f55200f695a13c2ca3aab35f8aa40a596b2f7
+          ref: ab2512e3e1b351cec09b3add9afdfabf9540ced5
           path: pdfium-build
       - name: Cache the matching mobile PDFium binary
         id: cache
         uses: actions/cache@v5
         with:
           path: pdfium-build/staging
-          key: pdfium-f15f552-8058-${{ inputs.os }}-${{ inputs.environment }}-${{ inputs.cpu }}
+          key: pdfium-ab2512e-8193-${{ inputs.os }}-${{ inputs.environment }}-${{ inputs.cpu }}
       - name: Install depot_tools
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
@@ -54,7 +54,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           steps/02-checkout.sh
-          test "$(git -C pdfium rev-parse HEAD)" = a5a7089234f121990b336b3841008009dca143bf
+          test "$(git -C pdfium rev-parse HEAD)" = ae33e57aff13857a4dd73b4bf59d399ab6d51da7
         timeout-minutes: 20
       - name: Apply the LiteParse fork and platform patches
         if: steps.cache.outputs.cache-hit != 'true'
@@ -73,7 +73,7 @@ jobs:
         run: |
           steps/07-stage.sh
           steps/08-licenses.sh
-          printf '%s\n' '{"buildRepository":"run-llama/pdfium-binaries","buildCommit":"f15f55200f695a13c2ca3aab35f8aa40a596b2f7","branch":"chromium/8058"}' > staging/anydoc-source.json
+          printf '%s\n' '{"buildRepository":"run-llama/pdfium-binaries","buildCommit":"ab2512e3e1b351cec09b3add9afdfabf9540ced5","branch":"chromium/8193"}' > staging/anydoc-source.json
       - name: Name the artifact
         id: name
         run: |

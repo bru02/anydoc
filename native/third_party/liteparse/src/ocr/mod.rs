@@ -2,7 +2,7 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "http-ocr", not(target_arch = "wasm32")))]
 pub mod http_simple;
 #[cfg(all(feature = "oar-ocr", not(target_arch = "wasm32")))]
 pub mod oar;
@@ -53,7 +53,7 @@ pub struct OcrWord {
 }
 
 mod image;
-pub use image::{EncodedOcrImage, OcrImage, OcrImageFormat};
+pub use image::{EncodedOcrImage, OcrImage, OcrImageFormat, OcrPixelFormat};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub type OcrFuture<'a> = Pin<
@@ -104,7 +104,7 @@ pub trait OcrEngine: Send + Sync {
     ) -> OcrFuture<'a> {
         Box::pin(async move {
             let (width, height) = image.dimensions();
-            let pixels = image.pixels(self.prefers_grayscale())?;
+            let pixels = image.pixels(self.pixel_format())?;
             self.recognize(&pixels, width, height, options).await
         })
     }
@@ -112,6 +112,15 @@ pub trait OcrEngine: Send + Sync {
     /// that binarize internally (Tesseract) do; color-trained engines want RGB.
     fn prefers_grayscale(&self) -> bool {
         false
+    }
+    /// The pixel layout `recognize` receives. Defaults to [`OcrPixelFormat::Gray8`]
+    /// when [`Self::prefers_grayscale`], otherwise [`OcrPixelFormat::Rgb8`].
+    fn pixel_format(&self) -> OcrPixelFormat {
+        if self.prefers_grayscale() {
+            OcrPixelFormat::Gray8
+        } else {
+            OcrPixelFormat::Rgb8
+        }
     }
     fn recognize<'a, 'b: 'a, 'c: 'a>(
         &'a self,
@@ -134,7 +143,7 @@ pub trait OcrEngine: Send + Sync {
     ) -> OcrFuture<'a> {
         Box::pin(async move {
             let (width, height) = image.dimensions();
-            let pixels = image.pixels(self.prefers_grayscale())?;
+            let pixels = image.pixels(self.pixel_format())?;
             self.recognize(&pixels, width, height, options).await
         })
     }
@@ -142,6 +151,15 @@ pub trait OcrEngine: Send + Sync {
     /// that binarize internally (Tesseract) do; color-trained engines want RGB.
     fn prefers_grayscale(&self) -> bool {
         false
+    }
+    /// The pixel layout `recognize` receives. Defaults to [`OcrPixelFormat::Gray8`]
+    /// when [`Self::prefers_grayscale`], otherwise [`OcrPixelFormat::Rgb8`].
+    fn pixel_format(&self) -> OcrPixelFormat {
+        if self.prefers_grayscale() {
+            OcrPixelFormat::Gray8
+        } else {
+            OcrPixelFormat::Rgb8
+        }
     }
     fn recognize<'a, 'b: 'a, 'c: 'a>(
         &'a self,

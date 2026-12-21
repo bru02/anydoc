@@ -192,7 +192,7 @@ fn extract_pdf(
         // Native OCR is best effort: never discard other readable pages when
         // Vision/ML Kit is unavailable. The tracked errors mark partial output.
         ocr_failure_fatal: false,
-        dpi: if ocr.mode == 2 { 240.0 } else { 144.0 },
+        dpi: Some(if ocr.mode == 2 { 240.0 } else { 144.0 }),
         num_workers: 1,
         output_format: OutputFormat::Markdown,
         continue_on_page_error: true,

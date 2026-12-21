@@ -57,7 +57,7 @@ async function framework(vendor, destination, simulator) {
 <key>CFBundleIdentifier</key><string>app.anydoc.pdfium</string>
 <key>CFBundleName</key><string>pdfium</string>
 <key>CFBundlePackageType</key><string>FMWK</string>
-<key>CFBundleShortVersionString</key><string>158.0.8058</string>
+<key>CFBundleShortVersionString</key><string>160.0.8193</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>MinimumOSVersion</key><string>${minimum}</string>
 <key>CFBundleSupportedPlatforms</key><array><string>${simulator ? "iPhoneSimulator" : "iPhoneOS"}</string></array>
@@ -85,7 +85,7 @@ async function notices(vendor, destination) {
   await cp(path.join(vendor, "LICENSE"), path.join(destination, "PDFium-LICENSE"));
   await cp(path.join(vendor, "licenses"), path.join(destination, "pdfium"), { recursive: true });
   await cp("LICENSE", path.join(destination, "AnyDoc-LICENSE"));
-  await writeFile(path.join(destination, "LiteParse-LICENSE.txt"), "LiteParse is licensed under Apache-2.0.\nhttps://github.com/run-llama/liteparse/blob/wasm-v2.17.0/LICENSE\n");
+  await writeFile(path.join(destination, "LiteParse-LICENSE.txt"), "LiteParse is licensed under Apache-2.0.\nhttps://github.com/run-llama/liteparse/blob/crates-v2.26.0/LICENSE\n");
   await cp(path.join(output, "rust-licenses.html"), path.join(destination, "rust-licenses.html"));
 }
 

@@ -36,6 +36,31 @@ pub struct EncodedOcrImage {
     pub format: OcrImageFormat,
 }
 
+/// Layout of OCR pixels: rows tightly packed, top row first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrPixelFormat {
+    /// 1 byte per pixel, Rec. 601 luma.
+    Gray8,
+    /// 3 bytes per pixel: red, green, blue.
+    #[default]
+    Rgb8,
+    /// 4 bytes per pixel: blue, green, red, then an unused byte. PDFium renders
+    /// this layout natively, so the page is rasterized into the buffer the
+    /// engine receives, with no conversion pass or second page-sized buffer.
+    Bgrx8,
+}
+
+impl OcrPixelFormat {
+    pub fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Gray8 => 1,
+            Self::Rgb8 => 3,
+            Self::Bgrx8 => 4,
+        }
+    }
+}
+
 /// One OCR image, with exactly one representation. Consumers borrow matching
 /// data and convert only when they need another representation. Pixel edits
 /// consume the image into pixels so stale encoded bytes cannot survive them.
@@ -47,8 +72,7 @@ pub enum OcrImage {
         data: Vec<u8>,
         width: u32,
         height: u32,
-        /// One byte per pixel when true, three RGB bytes otherwise.
-        grayscale: bool,
+        format: OcrPixelFormat,
     },
     Encoded {
         image: EncodedOcrImage,
@@ -100,43 +124,43 @@ impl OcrImage {
             });
         }
         Ok(Self::Pixels {
-            data: decoded_pixels(image::DynamicImage::from_decoder(decoder)?, false),
+            data: decoded_pixels(
+                image::DynamicImage::from_decoder(decoder)?,
+                OcrPixelFormat::Rgb8,
+            ),
             width,
             height,
-            grayscale: false,
+            format: OcrPixelFormat::Rgb8,
         })
     }
 
-    pub fn pixels(&self, grayscale: bool) -> Result<Cow<'_, [u8]>, LiteParseError> {
+    pub fn pixels(&self, format: OcrPixelFormat) -> Result<Cow<'_, [u8]>, LiteParseError> {
         match self {
             Self::Pixels {
                 data,
-                grayscale: source,
+                format: source,
                 ..
-            } if *source == grayscale => Ok(Cow::Borrowed(data)),
+            } if *source == format => Ok(Cow::Borrowed(data)),
             Self::Pixels {
                 data,
-                grayscale: true,
+                format: source,
                 ..
-            } => Ok(Cow::Owned(data.iter().flat_map(|v| [*v; 3]).collect())),
-            Self::Pixels { data, .. } => {
-                Ok(Cow::Owned(data.chunks_exact(3).map(rgb_luma).collect()))
-            }
+            } => Ok(Cow::Owned(convert_pixels(data, *source, format))),
             Self::Encoded { image, .. } => Ok(Cow::Owned(decoded_pixels(
                 image::load_from_memory(&image.data)?,
-                grayscale,
+                format,
             ))),
         }
     }
 
-    pub fn into_pixels(self, grayscale: bool) -> Result<Vec<u8>, LiteParseError> {
+    pub fn into_pixels(self, format: OcrPixelFormat) -> Result<Vec<u8>, LiteParseError> {
         match self {
             Self::Pixels {
                 data,
-                grayscale: source,
+                format: source,
                 ..
-            } if source == grayscale => Ok(data),
-            image => Ok(image.pixels(grayscale)?.into_owned()),
+            } if source == format => Ok(data),
+            image => Ok(image.pixels(format)?.into_owned()),
         }
     }
 
@@ -147,11 +171,21 @@ impl OcrImage {
                 data,
                 width,
                 height,
-                ..
-            } => Ok(Cow::Owned(EncodedOcrImage {
-                data: crate::extract::encode_pixels_png(data, *width, *height)?,
-                format: OcrImageFormat::Png,
-            })),
+                format,
+            } => {
+                // The PNG encoder reads 1 or 3 bytes per pixel as luma or RGB,
+                // but 4 as RGBA, so BGRx is reordered first.
+                let data = match format {
+                    OcrPixelFormat::Bgrx8 => {
+                        Cow::Owned(convert_pixels(data, *format, OcrPixelFormat::Rgb8))
+                    }
+                    _ => Cow::Borrowed(data.as_slice()),
+                };
+                Ok(Cow::Owned(EncodedOcrImage {
+                    data: crate::extract::encode_pixels_png(&data, *width, *height)?,
+                    format: OcrImageFormat::Png,
+                }))
+            }
         }
     }
 }
@@ -161,33 +195,50 @@ fn rgb_luma(rgb: &[u8]) -> u8 {
     ((77 * u32::from(rgb[0]) + 150 * u32::from(rgb[1]) + 29 * u32::from(rgb[2])) >> 8) as u8
 }
 
-fn decoded_pixels(image: image::DynamicImage, grayscale: bool) -> Vec<u8> {
-    match (image, grayscale) {
-        (image::DynamicImage::ImageLuma8(image), true) => image.into_raw(),
-        (image, grayscale) if !image.color().has_alpha() => {
+/// Reorders or reduces packed pixels from one layout to another.
+fn convert_pixels(data: &[u8], from: OcrPixelFormat, to: OcrPixelFormat) -> Vec<u8> {
+    let rgb = |px: &[u8]| match from {
+        OcrPixelFormat::Gray8 => [px[0]; 3],
+        OcrPixelFormat::Rgb8 => [px[0], px[1], px[2]],
+        OcrPixelFormat::Bgrx8 => [px[2], px[1], px[0]],
+    };
+    let pixels = data.chunks_exact(from.bytes_per_pixel());
+    let mut out = Vec::with_capacity(pixels.len() * to.bytes_per_pixel());
+    for px in pixels {
+        let [r, g, b] = rgb(px);
+        match to {
+            OcrPixelFormat::Gray8 => out.push(rgb_luma(&[r, g, b])),
+            OcrPixelFormat::Rgb8 => out.extend_from_slice(&[r, g, b]),
+            OcrPixelFormat::Bgrx8 => out.extend_from_slice(&[b, g, r, 255]),
+        }
+    }
+    out
+}
+
+fn decoded_pixels(image: image::DynamicImage, format: OcrPixelFormat) -> Vec<u8> {
+    match (image, format) {
+        (image::DynamicImage::ImageLuma8(image), OcrPixelFormat::Gray8) => image.into_raw(),
+        (image, format) if !image.color().has_alpha() => {
             let rgb = image.into_rgb8();
-            if grayscale {
-                rgb.pixels().map(|pixel| rgb_luma(&pixel.0)).collect()
-            } else {
-                rgb.into_raw()
+            match format {
+                OcrPixelFormat::Rgb8 => rgb.into_raw(),
+                format => convert_pixels(rgb.as_raw(), OcrPixelFormat::Rgb8, format),
             }
         }
-        (image, grayscale) => {
+        (image, format) => {
             let rgba = image.into_rgba8();
-            let mut pixels = Vec::with_capacity(
-                rgba.width() as usize * rgba.height() as usize * if grayscale { 1 } else { 3 },
-            );
+            let mut rgb = Vec::with_capacity(rgba.width() as usize * rgba.height() as usize * 3);
             for pixel in rgba.pixels() {
                 let alpha = u32::from(pixel[3]);
-                let rgb = [pixel[0], pixel[1], pixel[2]]
-                    .map(|c| ((u32::from(c) * alpha + 255 * (255 - alpha) + 127) / 255) as u8);
-                if grayscale {
-                    pixels.push(rgb_luma(&rgb));
-                } else {
-                    pixels.extend_from_slice(&rgb);
-                }
+                rgb.extend(
+                    [pixel[0], pixel[1], pixel[2]]
+                        .map(|c| ((u32::from(c) * alpha + 255 * (255 - alpha) + 127) / 255) as u8),
+                );
             }
-            pixels
+            match format {
+                OcrPixelFormat::Rgb8 => rgb,
+                format => convert_pixels(&rgb, OcrPixelFormat::Rgb8, format),
+            }
         }
     }
 }
@@ -222,9 +273,37 @@ mod tests {
         let image = OcrImage::from_file(path.to_str().unwrap()).unwrap();
         assert!(matches!(image, OcrImage::Pixels { .. }));
         assert_eq!(
-            image.pixels(false).unwrap().as_ref(),
+            image.pixels(OcrPixelFormat::Rgb8).unwrap().as_ref(),
             [255, 255, 255, 127, 127, 127, 0, 0, 255]
         );
-        assert_eq!(image.pixels(true).unwrap().as_ref(), [255, 127, 28]);
+        assert_eq!(
+            image.pixels(OcrPixelFormat::Gray8).unwrap().as_ref(),
+            [255, 127, 28]
+        );
+        assert_eq!(
+            image.pixels(OcrPixelFormat::Bgrx8).unwrap().as_ref(),
+            [255, 255, 255, 255, 127, 127, 127, 255, 255, 0, 0, 255]
+        );
+    }
+
+    #[test]
+    fn bgrx_pixels_convert_to_every_layout() {
+        let image = OcrImage::Pixels {
+            data: vec![10, 20, 200, 0, 255, 255, 255, 0],
+            width: 2,
+            height: 1,
+            format: OcrPixelFormat::Bgrx8,
+        };
+        assert_eq!(
+            image.pixels(OcrPixelFormat::Rgb8).unwrap().as_ref(),
+            [200, 20, 10, 255, 255, 255]
+        );
+        assert_eq!(
+            image.pixels(OcrPixelFormat::Gray8).unwrap().as_ref(),
+            [73, 255]
+        );
+        let png = image.encoded().unwrap();
+        let decoded = image::load_from_memory(&png.data).unwrap().into_rgb8();
+        assert_eq!(decoded.into_raw(), [200, 20, 10, 255, 255, 255]);
     }
 }

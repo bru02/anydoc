@@ -189,4 +189,4 @@ jobs:
         run: |
           cd artifacts
           sha256sum anydoc-*.tar.gz > SHA256SUMS
-          gh release create "$RELEASE_TAG" anydoc-*.tar.gz SHA256SUMS --verify-tag --title "$RELEASE_TAG" --notes 'Precompiled AnyDoc Rust core, LiteParse 2.17.0 and its PDFium fork at chromium/8058. iOS device/simulator and four Android ABIs. Source paths only cross the JS bridge; optional native Apple Vision and ML Kit OCR support fast/accurate modes.'
+          gh release create "$RELEASE_TAG" anydoc-*.tar.gz SHA256SUMS --verify-tag --title "$RELEASE_TAG" --notes 'Precompiled AnyDoc Rust core, LiteParse 2.26.0 and its PDFium fork at chromium/8193. iOS device/simulator and four Android ABIs. Source paths only cross the JS bridge; optional native Apple Vision and ML Kit OCR support fast/accurate modes.'
